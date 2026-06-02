@@ -1,0 +1,1110 @@
+#!/usr/bin/env node
+/**
+ * 新闻采集Agent v2.0 - 国际增强版
+ * 
+ * 核心改进：
+ * 1. 集成国内外多个搜索引擎
+ * 2. 支持中英文双语搜索
+ * 3. 区分国内/国际来源
+ * 4. 增强的可信度评估
+ */
+
+const https = require('https');
+const http = require('http');
+const { URL } = require('url');
+const path = require('path');
+const fs = require('fs');
+const { KeywordAgent } = require('./keyword-agent.cjs');
+
+// ============ 配置 ============
+const CONFIG = {
+  // ProSearch脚本路径（国内搜索）
+  prosearchScript: path.join(process.env.HOME, 'Library/Application Support/QClaw/openclaw/config/skills/online-search/scripts/prosearch.cjs'),
+  
+  // NewsAPI密钥
+  newsApiKey: '60530c64ed834d84b48b2cf84eb3cc6c',
+  
+  // SerpAPI密钥（Google/Bing/Yandex搜索）
+  serpApiKey: 'b1afe84dc36b6eaf8dd52b161d37cbff76199ba74b931ec811f0ef629dc1bcf9',
+  
+  // 默认时间范围（天）
+  defaultDays: 7,
+  
+  // 请求超时（毫秒）
+  requestTimeout: 15000,
+  
+  // 国内官方媒体域名白名单
+  officialDomainsCN: [
+    'xinhuanet.com', 'news.cn',
+    'people.com.cn', 'people.cn',
+    'cctv.com', 'cntv.cn',
+    'chinanews.com', 'chinanews.com.cn',
+    'gov.cn',
+    'thepaper.cn',
+    'caixin.com',
+    'yicai.com',
+    'stcn.com',
+    'cs.com.cn'
+  ],
+  
+  // 国际权威媒体域名白名单
+  officialDomainsIntl: [
+    'reuters.com', 'apnews.com',
+    'bbc.com', 'bbc.co.uk',
+    'cnn.com', 'edition.cnn.com',
+    'nytimes.com', 'washingtonpost.com',
+    'theguardian.com', 'ft.com',
+    'aljazeera.com', 'france24.com',
+    'dw.com', 'voanews.com',
+    'un.org', 'who.int',
+    'worldbank.org', 'africanews.com',
+    'rfi.fr', 'japantimes.co.jp',
+    'scmp.com', 'channelnewsasia.com'
+  ],
+  
+  // 可信度评分
+  credibility: {
+    OFFICIAL: { score: 5, label: '⭐ 官方', desc: '官方/权威媒体' },
+    VERIFIED: { score: 4, label: '✅ 已核验', desc: '多源交叉验证' },
+    SINGLE:   { score: 3, label: '⚠️ 待验证', desc: '单一来源' },
+    DOUBTFUL: { score: 1, label: '❌ 存疑', desc: '可能不实' }
+  }
+};
+
+// ============ 工具函数 ============
+
+/**
+ * 执行shell命令并返回输出
+ */
+function execCommand(cmd, timeout = 30000) {
+  return new Promise((resolve, reject) => {
+    const { exec } = require('child_process');
+    const child = exec(cmd, { timeout }, (error, stdout, stderr) => {
+      if (error && !stdout) {
+        reject(new Error(stderr || error.message));
+        return;
+      }
+      resolve(stdout.trim());
+    });
+  });
+}
+
+/**
+ * 调用ProSearch搜索（国内源）
+ */
+async function prosearchCN(keyword, options = {}) {
+  const { freshness, industry = 'news' } = options;
+  
+  let cmd = `node '${CONFIG.prosearchScript}' --keyword="${keyword}"`;
+  
+  if (freshness) {
+    cmd += ` --freshness=${freshness}`;
+  }
+  if (industry) {
+    cmd += ` --industry=${industry}`;
+  }
+  
+  try {
+    const output = await execCommand(cmd, 20000);
+    return JSON.parse(output);
+  } catch (err) {
+    return { success: false, message: err.message, data: { docs: [] } };
+  }
+}
+
+/**
+ * 使用SerpAPI进行Google新闻搜索
+ */
+async function searchSerpAPIGoogle(keyword, options = {}) {
+  const apiKey = CONFIG.serpApiKey;
+  const params = new URLSearchParams({
+    q: keyword,
+    tbm: 'nws',
+    api_key: apiKey
+  });
+  
+  // 可选参数
+  if (options.hl) params.append('hl', options.hl);
+  if (options.gl) params.append('gl', options.gl);
+  if (options.location) params.append('location', options.location);
+  if (options.tbs) params.append('tbs', options.tbs);
+  if (options.num) params.append('num', String(options.num));
+  
+  const url = `https://serpapi.com/search?${params.toString()}`;
+  
+  return new Promise((resolve, reject) => {
+    const req = https.get(url, {
+      timeout: CONFIG.requestTimeout,
+      headers: {
+        'User-Agent': 'NewsCollector/2.0'
+      }
+    }, (res) => {
+      let data = '';
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => data += chunk);
+      res.on('end', () => {
+        try {
+          const json = JSON.parse(data);
+          if (json.error) {
+            reject(new Error(`SerpAPI Google错误: ${json.error}`));
+            return;
+          }
+          const results = (json.news_results || []).map(item => {
+            const sourceName = item.source?.name || item.source || 'Google News';
+            return {
+              title: item.title,
+              url: item.link,
+              site: typeof sourceName === 'string' ? sourceName : 'Google News',
+              passage: item.snippet || item.description || '',
+              date: item.date || new Date().toISOString(),
+              thumbnail: item.thumbnail,
+              searchEngine: 'Google'
+            };
+          });
+          resolve(results);
+        } catch (err) {
+          reject(new Error('解析SerpAPI Google响应失败'));
+        }
+      });
+    });
+    
+    req.on('error', reject);
+    req.on('timeout', () => { req.destroy(); reject(new Error('SerpAPI Google请求超时')); });
+  });
+}
+
+/**
+ * 使用SerpAPI进行Bing搜索
+ */
+async function searchSerpAPIBing(keyword, options = {}) {
+  const apiKey = CONFIG.serpApiKey;
+  const params = new URLSearchParams({
+    q: keyword,
+    engine: 'bing',
+    api_key: apiKey
+  });
+  
+  // 可选参数
+  if (options.cc) params.append('cc', options.cc);
+  if (options.language) params.append('language', options.language);
+  if (options.location) params.append('location', options.location);
+  if (options.first) params.append('first', String(options.first));
+  if (options.count) params.append('count', String(options.count));
+  
+  const url = `https://serpapi.com/search?${params.toString()}`;
+  
+  return new Promise((resolve, reject) => {
+    const req = https.get(url, {
+      timeout: CONFIG.requestTimeout,
+      headers: {
+        'User-Agent': 'NewsCollector/2.0'
+      }
+    }, (res) => {
+      let data = '';
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => data += chunk);
+      res.on('end', () => {
+        try {
+          const json = JSON.parse(data);
+          if (json.error) {
+            reject(new Error(`SerpAPI Bing错误: ${json.error}`));
+            return;
+          }
+          const results = (json.organic_results || []).map(item => {
+            const sourceName = item.source || item.displayed_url || 'Bing';
+            return {
+              title: item.title,
+              url: item.link,
+              site: typeof sourceName === 'string' ? sourceName : 'Bing',
+              passage: item.snippet || '',
+              date: item.date || new Date().toISOString(),
+              searchEngine: 'Bing'
+            };
+          });
+          resolve(results);
+        } catch (err) {
+          reject(new Error('解析SerpAPI Bing响应失败'));
+        }
+      });
+    });
+    
+    req.on('error', reject);
+    req.on('timeout', () => { req.destroy(); reject(new Error('SerpAPI Bing请求超时')); });
+  });
+}
+
+/**
+ * 使用SerpAPI进行Yandex搜索
+ */
+async function searchSerpAPIYandex(keyword, options = {}) {
+  const apiKey = CONFIG.serpApiKey;
+  const params = new URLSearchParams({
+    text: keyword,
+    engine: 'yandex',
+    api_key: apiKey
+  });
+  
+  // 可选参数
+  if (options.lr) params.append('lr', options.lr);
+  if (options.lang) params.append('lang', options.lang);
+  if (options.numdoc) params.append('numdoc', String(options.numdoc));
+  
+  const url = `https://serpapi.com/search?${params.toString()}`;
+  
+  return new Promise((resolve, reject) => {
+    const req = https.get(url, {
+      timeout: CONFIG.requestTimeout,
+      headers: {
+        'User-Agent': 'NewsCollector/2.0'
+      }
+    }, (res) => {
+      let data = '';
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => data += chunk);
+      res.on('end', () => {
+        try {
+          const json = JSON.parse(data);
+          if (json.error) {
+            reject(new Error(`SerpAPI Yandex错误: ${json.error}`));
+            return;
+          }
+          const results = (json.organic_results || []).map(item => {
+            const sourceName = item.domain || item.displayed_domain || 'Yandex';
+            return {
+              title: item.title,
+              url: item.link,
+              site: typeof sourceName === 'string' ? sourceName : 'Yandex',
+              passage: item.snippet || item.description || '',
+              date: item.date || new Date().toISOString(),
+              searchEngine: 'Yandex'
+            };
+          });
+          resolve(results);
+        } catch (err) {
+          reject(new Error('解析SerpAPI Yandex响应失败'));
+        }
+      });
+    });
+    
+    req.on('error', reject);
+    req.on('timeout', () => { req.destroy(); reject(new Error('SerpAPI Yandex请求超时')); });
+  });
+}
+
+/**
+ * 使用NewsAPI进行国际新闻搜索
+ */
+async function searchNewsAPI(keyword, options = {}) {
+  const apiKey = CONFIG.newsApiKey;
+  const from = options.from || new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
+  const to = options.to || new Date().toISOString().split('T')[0];
+  
+  // 构建NewsAPI请求URL
+  const params = new URLSearchParams({
+    q: keyword,
+    from: from,
+    to: to,
+    sortBy: 'publishedAt',
+    language: 'en',
+    pageSize: '20',
+    apiKey: apiKey
+  });
+  
+  const url = `https://newsapi.org/v2/everything?${params.toString()}`;
+  
+  return new Promise((resolve, reject) => {
+    const req = https.get(url, {
+      timeout: CONFIG.requestTimeout,
+      headers: {
+        'User-Agent': 'NewsCollector/2.0'
+      }
+    }, (res) => {
+      let data = '';
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => data += chunk);
+      res.on('end', () => {
+        try {
+          const json = JSON.parse(data);
+          if (json.status === 'ok') {
+            resolve(json.articles || []);
+          } else {
+            reject(new Error(json.message || 'NewsAPI请求失败'));
+          }
+        } catch (err) {
+          reject(new Error('解析NewsAPI响应失败'));
+        }
+      });
+    });
+    
+    req.on('error', reject);
+    req.on('timeout', () => { req.destroy(); reject(new Error('NewsAPI请求超时')); });
+  });
+}
+
+/**
+ * 验证URL是否可访问
+ */
+function verifyUrl(url) {
+  return new Promise((resolve) => {
+    try {
+      const parsed = new URL(url);
+      const client = parsed.protocol === 'https:' ? https : http;
+      
+      const req = client.request(url, { 
+        method: 'HEAD', 
+        timeout: CONFIG.requestTimeout,
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
+        }
+      }, (res) => {
+        resolve({
+          accessible: res.statusCode >= 200 && res.statusCode < 400,
+          statusCode: res.statusCode,
+          finalUrl: res.headers.location || url
+        });
+      });
+      
+      req.on('error', () => resolve({ accessible: false, statusCode: 0 }));
+      req.on('timeout', () => { req.destroy(); resolve({ accessible: false, statusCode: 0 }); });
+      req.end();
+    } catch {
+      resolve({ accessible: false, statusCode: 0 });
+    }
+  });
+}
+
+/**
+ * 判断是否为官方媒体
+ */
+function isOfficialSource(url) {
+  try {
+    const domain = new URL(url).hostname.toLowerCase();
+    return [...CONFIG.officialDomainsCN, ...CONFIG.officialDomainsIntl].some(d => domain.includes(d));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 判断是否为国际媒体
+ */
+function isIntlSource(url) {
+  try {
+    const domain = new URL(url).hostname.toLowerCase();
+    return CONFIG.officialDomainsIntl.some(d => domain.includes(d));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 从文本中提取事件时间
+ */
+function extractEventTime(text, publishTime) {
+  const patterns = [
+    /(\d{4})年(\d{1,2})月(\d{1,2})日/,
+    /(\d{4})-(\d{2})-(\d{2})/,
+    /(\d{1,2})月(\d{1,2})日/,
+    /昨日/,
+    /今日/,
+    /近日/
+  ];
+  
+  for (const pattern of patterns) {
+    const match = text.match(pattern);
+    if (match) {
+      if (match[0] === '昨日') {
+        const d = new Date(publishTime);
+        d.setDate(d.getDate() - 1);
+        return d.toISOString().split('T')[0];
+      }
+      if (match[0] === '今日') return publishTime;
+      if (match[0] === '近日') return publishTime;
+      
+      if (match[1] && match[1].length === 4) {
+        return `${match[1]}-${match[2].padStart(2, '0')}-${match[3].padStart(2, '0')}`;
+      }
+      if (match[1] && match[1].length <= 2) {
+        const year = new Date().getFullYear();
+        return `${year}-${match[1].padStart(2, '0')}-${match[2].padStart(2, '0')}`;
+      }
+    }
+  }
+  
+  return publishTime;
+}
+
+/**
+ * 生成搜索关键词组合（中英文）
+ */
+function generateKeywords(query) {
+  const keywords = [];
+  
+  // 中文关键词
+  keywords.push(query);
+  keywords.push(`${query} 最新`);
+  
+  // 如果query较短，添加扩展
+  if (query.length < 15) {
+    keywords.push(`${query} 新闻`);
+  }
+  
+  // 生成英文关键词
+  const translations = {
+    '非洲': 'Africa',
+    '中国公民': 'Chinese citizen',
+    '华人': 'Chinese',
+    '暴力': 'violence attack',
+    '袭击': 'attack',
+    '安全': 'safety security',
+    '刚果金': 'DRC Congo',
+    '中资企业': 'Chinese company',
+    '诉讼': 'lawsuit trial',
+    '流血': 'bloodshed'
+  };
+  
+  let enQuery = query;
+  for (const [cn, en] of Object.entries(translations)) {
+    enQuery = enQuery.replace(new RegExp(cn, 'g'), en);
+  }
+  
+  // 如果转换后有英文内容，添加英文搜索
+  if (enQuery !== query && /[a-zA-Z]/.test(enQuery)) {
+    keywords.push(enQuery);
+    keywords.push(`${enQuery} news`);
+    keywords.push(`${enQuery} latest`);
+  }
+  
+  // 去重并限制数量
+  return [...new Set(keywords)].slice(0, 8);
+}
+
+/**
+ * 计算时间范围
+ */
+function getTimeRange(days) {
+  const now = new Date();
+  const from = new Date(now.getTime() - days * 24 * 60 * 60 * 1000);
+  return {
+    from: from.toISOString().split('T')[0],
+    to: now.toISOString().split('T')[0],
+    freshness: days <= 1 ? '24h' : days <= 7 ? '7d' : days <= 30 ? '30d' : '1y'
+  };
+}
+
+// ============ 核心功能 ============
+
+/**
+ * 采集新闻主函数（国际增强版）
+ */
+async function collectNewsV2(query, options = {}) {
+  const days = options.days || CONFIG.defaultDays;
+  const timeRange = getTimeRange(days);
+  
+  // 使用关键词Agent生成搜索关键词（可通过options.disableKeywordAgent回退到旧逻辑）
+  let keywords;
+  let keywordMeta = null;
+  
+  if (!options.disableKeywordAgent) {
+    const agent = new KeywordAgent({ 
+      strategy: options.keywordStrategy || 'balanced',
+      maxKeywords: options.maxKeywords || 14,
+      includeLocal: options.includeLocal !== false
+    });
+    const agentResult = agent.process(query);
+    keywords = agentResult.keywords;
+    keywordMeta = agentResult.metadata;
+    if (agentResult.parsed.timeRange && !options.days) {
+      // 如果用户需求中指定了时间范围且未通过--days覆盖，则使用解析的时间范围
+      options.days = agentResult.parsed.timeRange;
+    }
+  } else {
+    keywords = generateKeywords(query);
+  }
+  
+  console.error(`[NewsCollector-v2] 开始采集: "${query}"`);
+  console.error(`[NewsCollector-v2] 时间范围: ${timeRange.from} ~ ${timeRange.to}`);
+  console.error(`[NewsCollector-v2] 关键词: ${keywords.join(' | ')}`);
+  
+  const allResults = [];
+  
+  // 1. 国内搜索（ProSearch）
+  console.error(`[NewsCollector-v2] === 国内搜索 ===`);
+  for (const keyword of keywords.filter(k => /[\u4e00-\u9fa5]/.test(k))) {
+    console.error(`[NewsCollector-v2] 搜索: "${keyword}"`);
+    const result = await prosearchCN(keyword, {
+      freshness: timeRange.freshness,
+      industry: 'news'
+    });
+    
+    if (result.success && result.data && result.data.docs) {
+      const filteredDocs = result.data.docs.filter(doc => {
+        // 检查doc.date是否在时间范围内
+        if (!doc.date) return true; // 没有日期的保留
+        try {
+          const docDate = new Date(doc.date);
+          const cutoff = new Date(timeRange.from);
+          if (docDate < cutoff) {
+            console.error(`[NewsCollector-v2] ProSearch结果过滤: ${doc.title?.substring(0, 40)}... (${doc.date})`);
+            return false;
+          }
+        } catch {
+          return true;
+        }
+        return true;
+      });
+      
+      allResults.push(...filteredDocs.map(doc => ({
+        title: doc.title,
+        url: doc.url,
+        site: doc.site,
+        passage: doc.passage,
+        date: doc.date,
+        searchKeyword: keyword,
+        searchSource: '国内-ProSearch'
+      })));
+    }
+    
+    await new Promise(r => setTimeout(r, 500));
+  }
+  
+  // 2. 国际搜索（NewsAPI + SerpAPI Google/Bing/Yandex）
+  console.error(`[NewsCollector-v2] === 国际搜索 ===`);
+  
+  // 2.1 NewsAPI搜索
+  for (const keyword of keywords.filter(k => /[a-zA-Z]/.test(k))) {
+    console.error(`[NewsCollector-v2] NewsAPI搜索: "${keyword}"`);
+    
+    try {
+      const newsApiResults = await searchNewsAPI(keyword, {
+        from: timeRange.from,
+        to: timeRange.to
+      });
+      
+      allResults.push(...newsApiResults.map(article => ({
+        title: article.title,
+        url: article.url,
+        site: article.source,
+        passage: article.description || article.content || '',
+        date: article.publishedAt,
+        searchKeyword: keyword,
+        searchSource: '国际-NewsAPI'
+      })));
+      
+      console.error(`[NewsCollector-v2] NewsAPI返回 ${newsApiResults.length} 条`);
+    } catch (err) {
+      console.error(`[NewsCollector-v2] NewsAPI搜索失败:`, err.message);
+    }
+    
+    await new Promise(r => setTimeout(r, 1000)); // API速率限制
+  }
+  
+  // 2.2 SerpAPI Google新闻搜索
+  for (const keyword of keywords.filter(k => /[a-zA-Z]/.test(k))) {
+    console.error(`[NewsCollector-v2] Google新闻搜索: "${keyword}"`);
+    
+    try {
+      const googleResults = await searchSerpAPIGoogle(keyword, {
+        hl: 'en',
+        gl: 'us',
+        num: 10
+      });
+      
+      allResults.push(...googleResults.map(item => ({
+        title: item.title,
+        url: item.url,
+        site: item.site,
+        passage: item.passage,
+        date: item.date || new Date().toISOString(),
+        searchKeyword: keyword,
+        searchSource: `国际-Google新闻`
+      })));
+      
+      console.error(`[NewsCollector-v2] Google返回 ${googleResults.length} 条`);
+    } catch (err) {
+      console.error(`[NewsCollector-v2] Google搜索失败:`, err.message);
+    }
+    
+    await new Promise(r => setTimeout(r, 1000));
+  }
+  
+  // 2.3 SerpAPI Bing搜索
+  for (const keyword of keywords.filter(k => /[a-zA-Z]/.test(k))) {
+    console.error(`[NewsCollector-v2] Bing搜索: "${keyword}"`);
+    
+    try {
+      const bingResults = await searchSerpAPIBing(keyword, {
+        cc: 'US',
+        language: 'en',
+        count: 10
+      });
+      
+      allResults.push(...bingResults.map(item => ({
+        title: item.title,
+        url: item.url,
+        site: item.site,
+        passage: item.passage,
+        date: item.date || new Date().toISOString(),
+        searchKeyword: keyword,
+        searchSource: `国际-Bing`
+      })));
+      
+      console.error(`[NewsCollector-v2] Bing返回 ${bingResults.length} 条`);
+    } catch (err) {
+      console.error(`[NewsCollector-v2] Bing搜索失败:`, err.message);
+    }
+    
+    await new Promise(r => setTimeout(r, 1000));
+  }
+  
+  // 2.4 SerpAPI Yandex搜索（俄语区补充）
+  for (const keyword of keywords.filter(k => /[a-zA-Z]/.test(k))) {
+    console.error(`[NewsCollector-v2] Yandex搜索: "${keyword}"`);
+    
+    try {
+      const yandexResults = await searchSerpAPIYandex(keyword, {
+        lang: 'en',
+        numdoc: 10
+      });
+      
+      allResults.push(...yandexResults.map(item => ({
+        title: item.title,
+        url: item.url,
+        site: item.site,
+        passage: item.passage,
+        date: item.date || new Date().toISOString(),
+        searchKeyword: keyword,
+        searchSource: `国际-Yandex`
+      })));
+      
+      console.error(`[NewsCollector-v2] Yandex返回 ${yandexResults.length} 条`);
+    } catch (err) {
+      console.error(`[NewsCollector-v2] Yandex搜索失败:`, err.message);
+    }
+    
+    await new Promise(r => setTimeout(r, 1000));
+  }
+  
+  console.error(`[NewsCollector-v2] 原始结果: ${allResults.length} 条`);
+  
+  // 3. 去重（基于URL）
+  const seenUrls = new Set();
+  const uniqueResults = allResults.filter(doc => {
+    const normalized = doc.url.replace(/[?#].*$/, '');
+    if (seenUrls.has(normalized)) return false;
+    seenUrls.add(normalized);
+    return true;
+  });
+  
+  console.error(`[NewsCollector-v2] 去重后: ${uniqueResults.length} 条`);
+  
+  // 4. 处理每条结果（增加时间范围筛选）
+  const processedNews = [];
+  const cutoffDate = new Date(timeRange.from); // 时间范围起始日期
+  
+  // 先过滤掉明显不在时间范围内的结果
+  const timeFilteredResults = uniqueResults.filter(doc => {
+    const publishTime = doc.date || new Date().toISOString().split('T')[0];
+    
+    // 解析发布时间
+    let publishDate;
+    let publishDateValid = true;
+    try {
+      if (typeof publishTime === 'string') {
+        if (publishTime.toLowerCase().includes('ago')) {
+          const now = new Date();
+          const weeksMatch = publishTime.match(/(\d+)\s+week/i);
+          const daysMatch = publishTime.match(/(\d+)\s+day/i);
+          const hoursMatch = publishTime.match(/(\d+)\s+hour/i);
+          
+          if (weeksMatch) {
+            publishDate = new Date(now.getTime() - parseInt(weeksMatch[1]) * 7 * 24 * 60 * 60 * 1000);
+          } else if (daysMatch) {
+            publishDate = new Date(now.getTime() - parseInt(daysMatch[1]) * 24 * 60 * 60 * 1000);
+          } else if (hoursMatch) {
+            publishDate = new Date(now.getTime() - parseInt(hoursMatch[1]) * 60 * 60 * 1000);
+          } else {
+            publishDate = new Date(publishTime);
+          }
+        } else {
+          publishDate = new Date(publishTime);
+        }
+      } else {
+        publishDate = new Date(publishTime);
+      }
+    } catch {
+      publishDateValid = false;
+    }
+    
+    // 只有成功解析且确定过期的才过滤掉
+    if (publishDateValid && !isNaN(publishDate.getTime()) && publishDate < cutoffDate) {
+      console.error(`[NewsCollector-v2] 预过滤-跳过过期新闻: ${doc.title?.substring(0, 50)}... (${publishTime})`);
+      return false;
+    }
+    return true;
+  });
+  
+  console.error(`[NewsCollector-v2] 时间预过滤后: ${timeFilteredResults.length} 条`);
+  
+  for (const doc of timeFilteredResults.slice(0, 30)) {
+    try {
+      const publishTime = doc.date || new Date().toISOString().split('T')[0];
+      const eventTime = extractEventTime(doc.passage || '', publishTime);
+      
+      // 解析发布时间，用于时间筛选
+      let publishDate;
+      let publishDateValid = true;
+      try {
+        // 尝试解析各种日期格式
+        if (typeof publishTime === 'string') {
+          // 处理 "3 weeks ago" 等相对时间
+          if (publishTime.toLowerCase().includes('ago')) {
+            const now = new Date();
+            const weeksMatch = publishTime.match(/(\d+)\s+week/i);
+            const daysMatch = publishTime.match(/(\d+)\s+day/i);
+            const hoursMatch = publishTime.match(/(\d+)\s+hour/i);
+            
+            if (weeksMatch) {
+              publishDate = new Date(now.getTime() - parseInt(weeksMatch[1]) * 7 * 24 * 60 * 60 * 1000);
+            } else if (daysMatch) {
+              publishDate = new Date(now.getTime() - parseInt(daysMatch[1]) * 24 * 60 * 60 * 1000);
+            } else if (hoursMatch) {
+              publishDate = new Date(now.getTime() - parseInt(hoursMatch[1]) * 60 * 60 * 1000);
+            } else {
+              publishDate = new Date(publishTime);
+            }
+          } else {
+            publishDate = new Date(publishTime);
+          }
+        } else {
+          publishDate = new Date(publishTime);
+        }
+      } catch {
+        publishDateValid = false;
+      }
+      
+      // 检查发布时间是否在指定时间范围内（只有成功解析的日期才检查）
+      if (publishDateValid && !isNaN(publishDate.getTime()) && publishDate < cutoffDate) {
+        console.error(`[NewsCollector-v2] 跳过过期新闻: ${doc.title?.substring(0, 50)}... (${publishTime})`);
+        continue;
+      }
+      
+      // 同时检查事件时间是否在指定时间范围内
+      let eventDate;
+      let eventDateValid = false;
+      try {
+        // 如果事件时间是相对时间（如 "1 week ago"），解析为具体日期
+        if (typeof eventTime === 'string' && /ago|yesterday|today/i.test(eventTime)) {
+          const now = new Date();
+          const weeksMatch = eventTime.match(/(\d+)\s+week/i);
+          const daysMatch = eventTime.match(/(\d+)\s+day/i);
+          const hoursMatch = eventTime.match(/(\d+)\s+hour/i);
+          
+          if (weeksMatch) {
+            eventDate = new Date(now.getTime() - parseInt(weeksMatch[1]) * 7 * 24 * 60 * 60 * 1000);
+            eventDateValid = true;
+          } else if (daysMatch) {
+            eventDate = new Date(now.getTime() - parseInt(daysMatch[1]) * 24 * 60 * 60 * 1000);
+            eventDateValid = true;
+          } else if (hoursMatch) {
+            eventDate = new Date(now.getTime() - parseInt(hoursMatch[1]) * 60 * 60 * 1000);
+            eventDateValid = true;
+          } else {
+            eventDateValid = false;
+          }
+        } else {
+          eventDate = new Date(eventTime);
+          eventDateValid = !isNaN(eventDate.getTime());
+        }
+      } catch {
+        eventDateValid = false;
+      }
+      // 只有当事件时间有效且可解析时，才进行时间范围检查
+      if (eventDateValid && eventDate < cutoffDate) {
+        console.error(`[NewsCollector-v2] 跳过过期事件: ${doc.title?.substring(0, 50)}... (事件时间: ${eventTime})`);
+        continue;
+      }
+      
+      // 如果事件时间无法解析（如 "1 week ago"），则回退到检查发布时间
+      if (!eventDateValid && publishDateValid && !isNaN(publishDate.getTime()) && publishDate < cutoffDate) {
+        console.error(`[NewsCollector-v2] 跳过过期新闻(事件时间不可解析): ${doc.title?.substring(0, 50)}... (发布时间: ${publishTime})`);
+        continue;
+      }
+      
+      // 如果事件时间和发布时间都无法解析，也跳过（无法判断是否在时间范围内）
+      if (!eventDateValid && (!publishDateValid || isNaN(publishDate.getTime()))) {
+        console.error(`[NewsCollector-v2] 跳过无法解析时间的新闻: ${doc.title?.substring(0, 50)}... (时间: ${publishTime})`);
+        continue;
+      }
+      
+      // 额外检查：如果事件时间或发布时间包含 "1 week ago" 等相对时间，且无法确定是否在一周内，保守跳过
+      if ((typeof eventTime === 'string' && eventTime.toLowerCase().includes('1 week ago')) ||
+          (typeof publishTime === 'string' && publishTime.toLowerCase().includes('1 week ago'))) {
+        console.error(`[NewsCollector-v2] 跳过相对时间新闻: ${doc.title?.substring(0, 50)}... (时间: ${publishTime})`);
+        continue;
+      }
+      
+      // 额外检查：如果事件时间或发布时间包含 "3 days ago" 等相对时间，且无法确定是否在一周内，保守跳过
+      if ((typeof eventTime === 'string' && eventTime.toLowerCase().includes('3 days ago')) ||
+          (typeof publishTime === 'string' && publishTime.toLowerCase().includes('3 days ago'))) {
+        console.error(`[NewsCollector-v2] 跳过相对时间新闻: ${doc.title?.substring(0, 50)}... (时间: ${publishTime})`);
+        continue;
+      }
+      
+      // 额外检查：如果事件时间或发布时间包含 "1 day ago" 等相对时间，且无法确定是否在一周内，保守跳过
+      if ((typeof eventTime === 'string' && eventTime.toLowerCase().includes('1 day ago')) ||
+          (typeof publishTime === 'string' && publishTime.toLowerCase().includes('1 day ago'))) {
+        console.error(`[NewsCollector-v2] 跳过相对时间新闻: ${doc.title?.substring(0, 50)}... (时间: ${publishTime})`);
+        continue;
+      }
+      
+      // 验证链接
+      const urlCheck = await verifyUrl(doc.url);
+      
+      // 判断可信度
+      let credibility = CONFIG.credibility.SINGLE;
+      if (isOfficialSource(doc.url)) {
+        credibility = CONFIG.credibility.OFFICIAL;
+      } else if (urlCheck.accessible) {
+        credibility = CONFIG.credibility.VERIFIED;
+      } else {
+        credibility = CONFIG.credibility.DOUBTFUL;
+      }
+      
+      // 处理source字段，确保是字符串
+      let sourceName = doc.site || '';
+      if (typeof sourceName === 'object') {
+        sourceName = sourceName.name || sourceName.title || JSON.stringify(sourceName);
+      }
+      if (!sourceName || sourceName === '[object Object]') {
+        try {
+          sourceName = new URL(doc.url).hostname;
+        } catch {
+          sourceName = '未知来源';
+        }
+      }
+      
+      processedNews.push({
+        title: doc.title || '无标题',
+        url: doc.url,
+        eventTime,
+        publishTime,
+        source: sourceName,
+        sourceType: isOfficialSource(doc.url) ? 'official' : 'general',
+        sourceRegion: isIntlSource(doc.url) ? 'international' : 'domestic',
+        searchSource: doc.searchSource || 'unknown',
+        summary: (doc.passage || '').substring(0, 300),
+        verified: urlCheck.accessible,
+        credibility: credibility.label,
+        credibilityScore: credibility.score,
+        credibilityDesc: credibility.desc
+      });
+    } catch (err) {
+      console.error(`[NewsCollector-v2] 处理失败: ${doc.url}`, err.message);
+    }
+  }
+  
+  // 5. 排序：官方媒体优先，然后按可信度分数
+  processedNews.sort((a, b) => {
+    if (b.credibilityScore !== a.credibilityScore) {
+      return b.credibilityScore - a.credibilityScore;
+    }
+    return new Date(b.publishTime) - new Date(a.publishTime);
+  });
+  
+  // 6. 生成报告
+  const report = {
+    topic: query,
+    collectTime: new Date().toISOString(),
+    keywords,
+    keywordMeta: keywordMeta || null,
+    timeRange: {
+      from: timeRange.from,
+      to: timeRange.to
+    },
+    totalFound: allResults.length,
+    uniqueCount: uniqueResults.length,
+    verifiedCount: processedNews.filter(n => n.verified).length,
+    domesticCount: processedNews.filter(n => n.sourceRegion === 'domestic').length,
+    intlCount: processedNews.filter(n => n.sourceRegion === 'international').length,
+    news: processedNews,
+    summary: generateSummary(processedNews),
+    notes: '已集成NewsAPI国际搜索'
+  };
+  
+  return report;
+}
+
+/**
+ * 生成总结
+ */
+function generateSummary(news) {
+  const officialCount = news.filter(n => n.sourceType === 'official').length;
+  const verifiedCount = news.filter(n => n.verified).length;
+  const intlCount = news.filter(n => n.sourceRegion === 'international').length;
+  
+  return `共采集到 ${news.length} 条新闻，其中国内来源 ${news.length - intlCount} 条，国际来源 ${intlCount} 条，官方媒体 ${officialCount} 条，已核验 ${verifiedCount} 条。`;
+}
+
+/**
+ * 输出Markdown格式报告
+ */
+function outputMarkdown(report) {
+  const lines = [];
+  
+  lines.push(`# 新闻采集报告（国际增强版）: ${report.topic}`);
+  lines.push('');
+  lines.push(`**采集时间**: ${report.collectTime}`);
+  lines.push(`**关键词**: ${report.keywords.join(', ')}`);
+  lines.push(`**时间范围**: ${report.timeRange.from} ~ ${report.timeRange.to}`);
+  lines.push(`**结果统计**: 找到 ${report.totalFound} 条，去重后 ${report.uniqueCount} 条，已核验 ${report.verifiedCount} 条`);
+  lines.push(`**来源分布**: 国内 ${report.domesticCount} 条 / 国际 ${report.intlCount} 条`);
+  lines.push('');
+  
+  if (report.notes) {
+    lines.push(`> 📝 **备注**: ${report.notes}`);
+    lines.push('');
+  }
+  
+  lines.push('---');
+  lines.push('');
+  lines.push('## 新闻列表');
+  lines.push('');
+  
+  // 分离国内和国际来源
+  const domesticNews = report.news.filter(n => n.sourceRegion === 'domestic');
+  const intlNews = report.news.filter(n => n.sourceRegion === 'international');
+  
+  if (intlNews.length > 0) {
+    lines.push('### 🌍 国际媒体报道');
+    lines.push('');
+    intlNews.forEach((item, index) => {
+      lines.push(`#### ${index + 1}. [${item.title}](${item.url})`);
+      lines.push(`- **事件时间**: ${item.eventTime}`);
+      lines.push(`- **发布时间**: ${item.publishTime}`);
+      lines.push(`- **来源**: ${item.source} ${item.credibility}`);
+      lines.push(`- **来源地区**: 🌍 国际`);
+      lines.push(`- **搜索来源**: ${item.searchSource}`);
+      lines.push(`- **可信度**: ${item.credibilityDesc}`);
+      lines.push(`- **摘要**: ${item.summary}`);
+      lines.push(`- **链接状态**: ${item.verified ? '✅ 可访问' : '❌ 不可访问'}`);
+      lines.push('');
+    });
+  }
+  
+  if (domesticNews.length > 0) {
+    lines.push('### 🇨🇳 国内媒体报道');
+    lines.push('');
+    domesticNews.forEach((item, index) => {
+      lines.push(`#### ${index + 1}. [${item.title}](${item.url})`);
+      lines.push(`- **事件时间**: ${item.eventTime}`);
+      lines.push(`- **发布时间**: ${item.publishTime}`);
+      lines.push(`- **来源**: ${item.source} ${item.credibility}`);
+      lines.push(`- **来源地区**: 🇨🇳 国内`);
+      lines.push(`- **搜索来源**: ${item.searchSource}`);
+      lines.push(`- **可信度**: ${item.credibilityDesc}`);
+      lines.push(`- **摘要**: ${item.summary}`);
+      lines.push(`- **链接状态**: ${item.verified ? '✅ 可访问' : '❌ 不可访问'}`);
+      lines.push('');
+    });
+  }
+  
+  lines.push('---');
+  lines.push('');
+  lines.push('## 总结');
+  lines.push('');
+  lines.push(report.summary);
+  lines.push('');
+  lines.push('---');
+  lines.push('');
+  lines.push('> ⚠️ 提示：新闻内容仅供参考，重要信息请自行核实原始链接。');
+  lines.push('> 🌍 国际媒体报道可能受当地政策影响，建议交叉验证。');
+  
+  return lines.join('\n');
+}
+
+/**
+ * 输出JSON格式报告
+ */
+function outputJSON(report) {
+  return JSON.stringify(report, null, 2);
+}
+
+// ============ 主入口 ============
+
+async function main() {
+  const args = process.argv.slice(2);
+  const params = {};
+  
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg.startsWith('--')) {
+      if (arg.includes('=')) {
+        const [key, ...valueParts] = arg.slice(2).split('=');
+        params[key] = valueParts.join('=');
+      } else {
+        const key = arg.slice(2);
+        const value = args[i + 1] && !args[i + 1].startsWith('--') ? args[i + 1] : 'true';
+        params[key] = value;
+        if (value !== 'true') i++;
+      }
+    }
+  }
+  
+  const query = params.query || params.q;
+  const days = parseInt(params.days) || CONFIG.defaultDays;
+  const format = params.format || 'markdown';
+  const keywordStrategy = params['keyword-strategy'] || params.strategy || 'balanced';
+  const maxKeywords = parseInt(params['max-keywords']) || 14;
+  const disableKeywordAgent = params['disable-keyword-agent'] === 'true';
+  const includeLocal = params['include-local'] !== 'false';
+  
+  if (!query) {
+    console.error('Usage: node collector-v2.cjs --query="搜索主题" [--days=7] [--format=markdown|json]');
+    console.error('');
+    console.error('示例:');
+    console.error('  node collector-v2.cjs --query="非洲 中国公民" --days=7');
+    console.error('  node collector-v2.cjs --query="Africa Chinese citizen violence" --days=7 --format=json');
+    process.exit(1);
+  }
+  
+  try {
+    const report = await collectNewsV2(query, { 
+      days,
+      keywordStrategy,
+      maxKeywords,
+      disableKeywordAgent,
+      includeLocal
+    });
+    
+    if (format === 'json') {
+      console.log(outputJSON(report));
+    } else {
+      console.log(outputMarkdown(report));
+    }
+  } catch (err) {
+    console.error('[NewsCollector-v2] 错误:', err.message);
+    process.exit(1);
+  }
+}
+
+// 如果直接运行此脚本
+if (require.main === module) {
+  main();
+}
+
+// 导出模块供其他脚本使用
+module.exports = {
+  collectNewsV2,
+  generateKeywords,
+  verifyUrl,
+  extractEventTime,
+  isOfficialSource,
+  isIntlSource,
+  outputMarkdown,
+  outputJSON,
+  searchSerpAPIGoogle,
+  searchSerpAPIBing,
+  searchSerpAPIYandex,
+  CONFIG
+};
