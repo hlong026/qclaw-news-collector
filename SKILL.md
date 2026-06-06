@@ -33,6 +33,7 @@ metadata:
 | 国际 | Google新闻 (SerpAPI) | 英文 | Google新闻搜索 |
 | 国际 | Bing (SerpAPI) | 英文 | Bing搜索 |
 | 国际 | Yandex (SerpAPI) | 英文 | 俄语区补充 |
+| 社交 | X/Twitter (Apify) | 中/英 | 社媒爆料，默认关闭，需 `--social` + `APIFY_TOKEN` |
 
 ### 媒体来源识别
 
@@ -83,6 +84,12 @@ node ~/.agents/skills/news-collector/scripts/collector-v2.cjs --query="非洲 �
 
 # 纯英文搜索（国际源为主）
 node ~/.agents/skills/news-collector/scripts/collector-v2.cjs --query="Africa Chinese citizen violence" --days=7
+
+# 开启社媒搜索（X/Twitter，需先 export APIFY_TOKEN，按量计费）
+export APIFY_TOKEN="apify_api_xxx"
+node ~/.agents/skills/news-collector/scripts/collector-v2.cjs --query="东南亚 中国公民 诈骗" --days=7 --social
+#   --social-max=20       社媒每个关键词最多抓取条数（免费版上限 20）
+#   --social-keywords=3   社媒使用前 N 个（最宽的）关键词，控制成本
 
 # 指定时间范围
 node ~/.agents/skills/news-collector/scripts/collector.cjs --query="AI行业新闻" --days=7
@@ -169,6 +176,7 @@ node ~/.agents/skills/news-collector/scripts/collector-v2.cjs --query="Africa Ch
 | ⭐ 官方 | 官方/权威媒体 | 新华社、央视、人民日报、政府网站等 |
 | ✅ 已核验 | 多源交叉验证 | 2个以上独立来源报道同一事件 |
 | ⚠️ 待验证 | 单一来源 | 仅1个来源报道，或来源为自媒体 |
+| 📱 社交 | 社交媒体爆料 | 来自 X/Twitter 等社媒，未经核实，仅作线索 |
 | ❌ 存疑 | 可能不实 | 链接不可访问、内容异常、与其他来源矛盾 |
 
 ## 官方媒体白名单
@@ -217,6 +225,15 @@ collector-v2.cjs 支持三种搜索源，开箱即用程度如下：
 | 国内 ProSearch | 无需配置 | ✅ | 内置在 QClaw online-search skill 中，随 QClaw 安装自带 |
 | NewsAPI | 需配置密钥 | ⚠️ | 需注册 https://newsapi.org 获取免费 API Key |
 | SerpAPI (Google/Bing) | 需配置密钥 | ⚠️ | 需注册 https://serpapi.com 获取 API Key |
+| Apify X/Twitter 社媒 | 需环境变量 | ⚠️ | 需 `export APIFY_TOKEN`，从 https://console.apify.com/account/integrations 获取；默认关闭，`--social` 开启 |
+
+#### 配置 Apify Token（社媒搜索）
+
+社媒搜索通过环境变量读取 Token（**不写进代码**）：
+```bash
+export APIFY_TOKEN="apify_api_xxxxxxxx"
+```
+默认使用免费版可用的 `danek/twitter-scraper-ppr` actor（免费用户单次上限 20 条/关键词）。未设置 Token 时社媒环节会自动跳过，不影响其他搜索源。
 
 #### 配置 NewsAPI 密钥
 

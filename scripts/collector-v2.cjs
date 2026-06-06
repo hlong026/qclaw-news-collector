@@ -26,7 +26,14 @@ const CONFIG = {
   
   // SerpAPI密钥（Google/Bing/Yandex搜索）
   serpApiKey: 'b1afe84dc36b6eaf8dd52b161d37cbff76199ba74b931ec811f0ef629dc1bcf9',
-  
+
+  // Apify 社媒搜索（X/Twitter）。Token 从环境变量 APIFY_TOKEN 读取，绝不硬编码。
+  apify: {
+    actorX: 'danek~twitter-scraper-ppr', // 免费版 API 可用（免费用户单次上限 20 条）
+    freeMaxItems: 20,                    // danek 对免费用户的单次上限
+    maxKeywords: 3                       // 社媒按量计费，只取前 N 个关键词控制成本
+  },
+
   // 默认时间范围（天）
   defaultDays: 7,
   
@@ -67,6 +74,7 @@ const CONFIG = {
     OFFICIAL: { score: 5, label: '⭐ 官方', desc: '官方/权威媒体' },
     VERIFIED: { score: 4, label: '✅ 已核验', desc: '多源交叉验证' },
     SINGLE:   { score: 3, label: '⚠️ 待验证', desc: '单一来源' },
+    SOCIAL:   { score: 2, label: '📱 社交', desc: '社交媒体爆料，需人工核实' },
     DOUBTFUL: { score: 1, label: '❌ 存疑', desc: '可能不实' }
   }
 };
@@ -289,6 +297,82 @@ async function searchSerpAPIYandex(keyword, options = {}) {
     req.on('error', reject);
     req.on('timeout', () => { req.destroy(); reject(new Error('SerpAPI Yandex请求超时')); });
   });
+}
+
+/**
+ * HTTPS POST + JSON 请求/响应（用于 Apify run-sync 接口）
+ */
+function httpsPostJSON(url, body, timeout = 120000) {
+  return new Promise((resolve, reject) => {
+    const payload = Buffer.from(JSON.stringify(body), 'utf8');
+    const parsed = new URL(url);
+    const req = https.request({
+      hostname: parsed.hostname,
+      path: parsed.pathname + parsed.search,
+      method: 'POST',
+      timeout,
+      headers: {
+        'Content-Type': 'application/json',
+        'Content-Length': payload.length,
+        'User-Agent': 'NewsCollector/2.0'
+      }
+    }, (res) => {
+      let data = '';
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => data += chunk);
+      res.on('end', () => {
+        try {
+          resolve(JSON.parse(data));
+        } catch {
+          reject(new Error('解析 Apify 响应失败'));
+        }
+      });
+    });
+    req.on('error', reject);
+    req.on('timeout', () => { req.destroy(); reject(new Error('Apify 请求超时')); });
+    req.write(payload);
+    req.end();
+  });
+}
+
+/**
+ * 使用 Apify (danek/twitter-scraper-ppr) 搜索 X/Twitter 社媒帖子。
+ * 用 X 原生 since: 操作符按时间段过滤；Token 从环境变量 APIFY_TOKEN 读取。
+ * 返回统一结构 {title, url, site, passage, date}，与其他搜索源一致。
+ */
+async function searchApifyX(keyword, options = {}) {
+  const token = process.env.APIFY_TOKEN;
+  if (!token) {
+    throw new Error('未设置 APIFY_TOKEN 环境变量，跳过社媒搜索');
+  }
+
+  const maxItems = Math.min(options.maxItems || CONFIG.apify.freeMaxItems, CONFIG.apify.freeMaxItems);
+  let query = keyword;
+  if (options.from) query += ` since:${options.from}`; // X 原生时间操作符，只取该日期之后
+
+  const url = `https://api.apify.com/v2/acts/${CONFIG.apify.actorX}/run-sync-get-dataset-items?token=${token}`;
+  const input = { query, search_type: 'Latest', max_posts: maxItems };
+
+  const items = await httpsPostJSON(url, input);
+  if (!Array.isArray(items)) {
+    const msg = items && items.error ? items.error.message : '未知错误';
+    throw new Error(`Apify 返回异常: ${msg}`);
+  }
+
+  return items
+    .filter(it => it && it.tweet_id) // 过滤占位/空对象
+    .map(it => {
+      const screen = it.screen_name || (it.user_info && it.user_info.screen_name) || '';
+      const text = it.text || it.full_text || '';
+      return {
+        title: text.replace(/\s+/g, ' ').slice(0, 60) || `@${screen} 的推文`,
+        url: screen && it.tweet_id ? `https://x.com/${screen}/status/${it.tweet_id}` : (it.url || ''),
+        site: screen ? `@${screen} (X)` : 'X/Twitter',
+        passage: text,
+        date: it.created_at || it.createdAt || new Date().toISOString(),
+        searchEngine: 'X/Twitter'
+      };
+    });
 }
 
 /**
@@ -685,8 +769,45 @@ async function collectNewsV2(query, options = {}) {
     await new Promise(r => setTimeout(r, 1000));
   }
   
+  // 2.5 社媒搜索（Apify X/Twitter）—— 默认关闭，--social 开启，按量计费
+  if (options.enableSocial) {
+    console.error(`[NewsCollector-v2] === 社媒搜索 (X/Twitter) ===`);
+    if (!process.env.APIFY_TOKEN) {
+      console.error(`[NewsCollector-v2] ⚠️ 未设置 APIFY_TOKEN，跳过社媒搜索`);
+    } else {
+      // 社媒按量计费，只取 N 个关键词。X 社媒搜索对多词 AND 极敏感：
+      // keyword-agent 为新闻生成的是 3 词精确组合（如"泰国 中国公民 暴力"），在 X 上几乎搜不到。
+      // 因此社媒侧把每个关键词截断到前 2 个词（保留地区+对象，去掉事件类型词），并去重。
+      const socialKeywords = [...new Set(
+        keywords.map(k => k.split(/\s+/).slice(0, 2).join(' '))
+      )].slice(0, options.socialMaxKeywords || CONFIG.apify.maxKeywords);
+      for (const keyword of socialKeywords) {
+        console.error(`[NewsCollector-v2] X搜索: "${keyword}"`);
+        try {
+          const xResults = await searchApifyX(keyword, {
+            from: timeRange.from,
+            maxItems: options.socialMax || CONFIG.apify.freeMaxItems
+          });
+          allResults.push(...xResults.map(item => ({
+            title: item.title,
+            url: item.url,
+            site: item.site,
+            passage: item.passage,
+            date: item.date,
+            searchKeyword: keyword,
+            searchSource: '社交-X/Twitter'
+          })));
+          console.error(`[NewsCollector-v2] X返回 ${xResults.length} 条`);
+        } catch (err) {
+          console.error(`[NewsCollector-v2] X搜索失败:`, err.message);
+        }
+        await new Promise(r => setTimeout(r, 1000));
+      }
+    }
+  }
+
   console.error(`[NewsCollector-v2] 原始结果: ${allResults.length} 条`);
-  
+
   // 3. 去重（基于URL）
   const seenUrls = new Set();
   const uniqueResults = allResults.filter(doc => {
@@ -745,8 +866,14 @@ async function collectNewsV2(query, options = {}) {
   });
   
   console.error(`[NewsCollector-v2] 时间预过滤后: ${timeFilteredResults.length} 条`);
-  
-  for (const doc of timeFilteredResults.slice(0, 30)) {
+
+  // 社媒结果是最后追加的，若直接 slice(0,30) 会被前面的新闻挤掉。
+  // 因此社媒结果全部保留，再加最多 30 条新闻一起处理。
+  const socialDocs = timeFilteredResults.filter(d => (d.searchSource || '').includes('社交'));
+  const newsDocs = timeFilteredResults.filter(d => !(d.searchSource || '').includes('社交'));
+  const docsToProcess = [...socialDocs, ...newsDocs.slice(0, 30)];
+
+  for (const doc of docsToProcess) {
     try {
       const publishTime = doc.date || new Date().toISOString().split('T')[0];
       const eventTime = extractEventTime(doc.passage || '', publishTime);
@@ -861,9 +988,12 @@ async function collectNewsV2(query, options = {}) {
       // 验证链接
       const urlCheck = await verifyUrl(doc.url);
       
-      // 判断可信度
+      // 判断可信度（社媒来源强制为「社交」等级，需人工核实）
+      const isSocial = (doc.searchSource || '').includes('社交');
       let credibility = CONFIG.credibility.SINGLE;
-      if (isOfficialSource(doc.url)) {
+      if (isSocial) {
+        credibility = CONFIG.credibility.SOCIAL;
+      } else if (isOfficialSource(doc.url)) {
         credibility = CONFIG.credibility.OFFICIAL;
       } else if (urlCheck.accessible) {
         credibility = CONFIG.credibility.VERIFIED;
@@ -890,8 +1020,8 @@ async function collectNewsV2(query, options = {}) {
         eventTime,
         publishTime,
         source: sourceName,
-        sourceType: isOfficialSource(doc.url) ? 'official' : 'general',
-        sourceRegion: isIntlSource(doc.url) ? 'international' : 'domestic',
+        sourceType: isSocial ? 'social' : (isOfficialSource(doc.url) ? 'official' : 'general'),
+        sourceRegion: isSocial ? 'social' : (isIntlSource(doc.url) ? 'international' : 'domestic'),
         searchSource: doc.searchSource || 'unknown',
         summary: (doc.passage || '').substring(0, 300),
         verified: urlCheck.accessible,
@@ -927,9 +1057,10 @@ async function collectNewsV2(query, options = {}) {
     verifiedCount: processedNews.filter(n => n.verified).length,
     domesticCount: processedNews.filter(n => n.sourceRegion === 'domestic').length,
     intlCount: processedNews.filter(n => n.sourceRegion === 'international').length,
+    socialCount: processedNews.filter(n => n.sourceRegion === 'social').length,
     news: processedNews,
     summary: generateSummary(processedNews),
-    notes: '已集成NewsAPI国际搜索'
+    notes: options.enableSocial ? '已集成NewsAPI国际搜索 + Apify社媒搜索(X/Twitter)' : '已集成NewsAPI国际搜索'
   };
   
   return report;
@@ -942,8 +1073,14 @@ function generateSummary(news) {
   const officialCount = news.filter(n => n.sourceType === 'official').length;
   const verifiedCount = news.filter(n => n.verified).length;
   const intlCount = news.filter(n => n.sourceRegion === 'international').length;
-  
-  return `共采集到 ${news.length} 条新闻，其中国内来源 ${news.length - intlCount} 条，国际来源 ${intlCount} 条，官方媒体 ${officialCount} 条，已核验 ${verifiedCount} 条。`;
+  const socialCount = news.filter(n => n.sourceRegion === 'social').length;
+  const domesticCount = news.length - intlCount - socialCount;
+
+  let s = `共采集到 ${news.length} 条信息，其中国内来源 ${domesticCount} 条，国际来源 ${intlCount} 条，社交媒体 ${socialCount} 条，官方媒体 ${officialCount} 条，已核验 ${verifiedCount} 条。`;
+  if (socialCount > 0) {
+    s += ' ⚠️ 社交媒体内容为未核实爆料，仅作线索，请以官方/权威媒体报道为准。';
+  }
+  return s;
 }
 
 /**
@@ -958,7 +1095,7 @@ function outputMarkdown(report) {
   lines.push(`**关键词**: ${report.keywords.join(', ')}`);
   lines.push(`**时间范围**: ${report.timeRange.from} ~ ${report.timeRange.to}`);
   lines.push(`**结果统计**: 找到 ${report.totalFound} 条，去重后 ${report.uniqueCount} 条，已核验 ${report.verifiedCount} 条`);
-  lines.push(`**来源分布**: 国内 ${report.domesticCount} 条 / 国际 ${report.intlCount} 条`);
+  lines.push(`**来源分布**: 国内 ${report.domesticCount} 条 / 国际 ${report.intlCount} 条 / 社交媒体 ${report.socialCount || 0} 条`);
   lines.push('');
   
   if (report.notes) {
@@ -971,10 +1108,11 @@ function outputMarkdown(report) {
   lines.push('## 新闻列表');
   lines.push('');
   
-  // 分离国内和国际来源
+  // 分离国内、国际、社交来源
   const domesticNews = report.news.filter(n => n.sourceRegion === 'domestic');
   const intlNews = report.news.filter(n => n.sourceRegion === 'international');
-  
+  const socialNews = report.news.filter(n => n.sourceRegion === 'social');
+
   if (intlNews.length > 0) {
     lines.push('### 🌍 国际媒体报道');
     lines.push('');
@@ -1008,7 +1146,21 @@ function outputMarkdown(report) {
       lines.push('');
     });
   }
-  
+
+  if (socialNews.length > 0) {
+    lines.push('### 📱 社交媒体爆料（未核实，仅作线索）');
+    lines.push('');
+    socialNews.forEach((item, index) => {
+      lines.push(`#### ${index + 1}. [${item.title}](${item.url})`);
+      lines.push(`- **发布时间**: ${item.publishTime}`);
+      lines.push(`- **来源**: ${item.source} ${item.credibility}`);
+      lines.push(`- **搜索来源**: ${item.searchSource}`);
+      lines.push(`- **可信度**: ${item.credibilityDesc}`);
+      lines.push(`- **内容**: ${item.summary}`);
+      lines.push('');
+    });
+  }
+
   lines.push('---');
   lines.push('');
   lines.push('## 总结');
@@ -1058,23 +1210,35 @@ async function main() {
   const maxKeywords = parseInt(params['max-keywords']) || 14;
   const disableKeywordAgent = params['disable-keyword-agent'] === 'true';
   const includeLocal = params['include-local'] !== 'false';
+  const enableSocial = params['social'] === 'true' || params['enable-social'] === 'true';
+  const socialMax = parseInt(params['social-max']) || CONFIG.apify.freeMaxItems;
+  const socialMaxKeywords = parseInt(params['social-keywords']) || CONFIG.apify.maxKeywords;
   
   if (!query) {
-    console.error('Usage: node collector-v2.cjs --query="搜索主题" [--days=7] [--format=markdown|json]');
+    console.error('Usage: node collector-v2.cjs --query="搜索主题" [--days=7] [--format=markdown|json] [--social]');
+    console.error('');
+    console.error('选项:');
+    console.error('  --social              开启社媒搜索(X/Twitter, 需 APIFY_TOKEN 环境变量, 按量计费)');
+    console.error('  --social-max=20       社媒每个关键词最多抓取条数(免费版上限20)');
+    console.error('  --social-keywords=3   社媒搜索使用前N个关键词(控制成本)');
     console.error('');
     console.error('示例:');
     console.error('  node collector-v2.cjs --query="非洲 中国公民" --days=7');
+    console.error('  node collector-v2.cjs --query="东南亚 中国公民 诈骗" --days=7 --social');
     console.error('  node collector-v2.cjs --query="Africa Chinese citizen violence" --days=7 --format=json');
     process.exit(1);
   }
   
   try {
-    const report = await collectNewsV2(query, { 
+    const report = await collectNewsV2(query, {
       days,
       keywordStrategy,
       maxKeywords,
       disableKeywordAgent,
-      includeLocal
+      includeLocal,
+      enableSocial,
+      socialMax,
+      socialMaxKeywords
     });
     
     if (format === 'json') {
@@ -1106,5 +1270,6 @@ module.exports = {
   searchSerpAPIGoogle,
   searchSerpAPIBing,
   searchSerpAPIYandex,
+  searchApifyX,
   CONFIG
 };
