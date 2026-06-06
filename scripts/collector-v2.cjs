@@ -654,19 +654,18 @@ function computeRelevance(text, intentTokens) {
 }
 
 /**
- * 真实存在（确信）综合判定 —— 5 条标准：
- * ①链接可访问 ②发布+发生时间都在范围内 ③≥2来源 ④内容无矛盾 ⑤与意图一致
- * 链接不可访问 = ❌存疑；五条全满足 = ✅确信；其余 = ⚠️待验证。
+ * 真实存在（确信）综合判定 —— 4 条标准：
+ * ①链接可访问 ②发布+发生时间都在范围内 ③≥2来源 ④与搜索意图一致
+ * 链接不可访问 = ❌存疑；四条全满足 = ✅确信；其余 = ⚠️待验证。
  */
 function assessRealExistence(item) {
   const linkOk = !!item.verified;
   const timeOk = !!item.eventInRange && !!item.publishInRange;
   const multiSource = (item.sourceCount || 1) >= 2;
-  const noContradiction = item.noContradiction !== false; // 默认无矛盾（P2：跨源矛盾检测待加强）
   const intentOk = item.intentConsistent !== false;
   if (!linkOk) return { label: '❌ 存疑', met: 0 };
-  const met = [linkOk, timeOk, multiSource, noContradiction, intentOk].filter(Boolean).length;
-  if (linkOk && timeOk && multiSource && noContradiction && intentOk) return { label: '✅ 确信', met };
+  const met = [linkOk, timeOk, multiSource, intentOk].filter(Boolean).length;
+  if (linkOk && timeOk && multiSource && intentOk) return { label: '✅ 确信', met };
   return { label: '⚠️ 待验证', met };
 }
 
@@ -1287,7 +1286,7 @@ function outputMarkdown(report) {
   });
   lines.push('');
   lines.push('> **是否交叉验证** = 多个独立来源报道同一事件(✅是N源 / ⚠️单源)。');
-  lines.push('> **是否真实存在(✅确信)** = 同时满足：①链接可访问 ②发布+发生时间均在范围内 ③≥2来源 ④内容无矛盾 ⑤与搜索意图一致；链接打不开记 ❌存疑，部分满足记 ⚠️待验证。');
+  lines.push('> **是否真实存在(✅确信)** = 同时满足：①链接可访问 ②发布+发生时间均在范围内 ③≥2来源 ④与搜索意图一致；链接打不开记 ❌存疑，部分满足记 ⚠️待验证。');
   lines.push('');
 
   lines.push('---');
@@ -1304,7 +1303,7 @@ function outputMarkdown(report) {
     if (regionLabel) lines.push(`- **来源地区**: ${regionLabel}`);
     lines.push(`- **搜索来源**: ${item.searchSource}`);
     lines.push(`- **可信度**: ${item.credibilityDesc}`);
-    lines.push(`- **真实存在**: ${(item.realExistence && item.realExistence.label) || '⚠️ 待验证'}（满足 ${(item.realExistence && item.realExistence.met) || 0}/5 条）`);
+    lines.push(`- **真实存在**: ${(item.realExistence && item.realExistence.label) || '⚠️ 待验证'}（满足 ${(item.realExistence && item.realExistence.met) || 0}/4 条）`);
     lines.push(`- **摘要**: ${item.summary}`);
     lines.push(`- **链接状态**: ${item.verified ? '✅ 可访问' : '❌ 不可访问'}`);
     lines.push('');
