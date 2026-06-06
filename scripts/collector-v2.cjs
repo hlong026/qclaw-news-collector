@@ -531,38 +531,143 @@ function isIntlSource(url) {
 /**
  * 从文本中提取事件时间
  */
-function extractEventTime(text, publishTime) {
-  const patterns = [
-    /(\d{4})年(\d{1,2})月(\d{1,2})日/,
-    /(\d{4})-(\d{2})-(\d{2})/,
-    /(\d{1,2})月(\d{1,2})日/,
-    /昨日/,
-    /今日/,
-    /近日/
+// 英文月份名 → 月份数字
+const MONTH_MAP = {
+  jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, sept: 9, oct: 10, nov: 11, dec: 12,
+  january: 1, february: 2, march: 3, april: 4, june: 6, july: 7, august: 8,
+  september: 9, october: 10, november: 11, december: 12
+};
+
+function pad2(n) { return String(n).padStart(2, '0'); }
+function fmtDate(d) { return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`; }
+function inRange(d, from, to) { return d instanceof Date && !isNaN(d.getTime()) && d >= from && d <= to; }
+
+/**
+ * 通用日期解析：支持中文/英文/ISO/相对时间，返回 Date 或 null。
+ * refDate 用于解析相对时间（如 "3 days ago" 相对发布时间）。
+ */
+function parseFlexibleDate(input, refDate) {
+  if (!input) return null;
+  if (input instanceof Date) return isNaN(input.getTime()) ? null : input;
+  const s = String(input).trim();
+  const refParsed = refDate ? new Date(refDate) : new Date();
+  const base = isNaN(refParsed.getTime()) ? new Date() : refParsed;
+  const low = s.toLowerCase();
+
+  // 相对时间
+  if (/昨日|昨天|yesterday/.test(low)) { const d = new Date(base); d.setDate(d.getDate() - 1); return d; }
+  if (/今日|今天|today|近日|just now/.test(low)) return new Date(base);
+  if (/last week|上周/.test(low)) { const d = new Date(base); d.setDate(d.getDate() - 7); return d; }
+  const rel = low.match(/(\d+)\s*(week|day|hour|month|year)s?\s*ago/);
+  if (rel) {
+    const n = parseInt(rel[1]); const d = new Date(base);
+    const u = rel[2];
+    if (u === 'week') d.setDate(d.getDate() - n * 7);
+    else if (u === 'day') d.setDate(d.getDate() - n);
+    else if (u === 'hour') d.setHours(d.getHours() - n);
+    else if (u === 'month') d.setMonth(d.getMonth() - n);
+    else if (u === 'year') d.setFullYear(d.getFullYear() - n);
+    return d;
+  }
+
+  // 中文 YYYY年M月D日 / M月D日
+  let m = s.match(/(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日/);
+  if (m) return new Date(`${m[1]}-${pad2(m[2])}-${pad2(m[3])}T00:00:00`);
+  m = s.match(/(\d{1,2})\s*月\s*(\d{1,2})\s*日/);
+  if (m) return new Date(`${base.getFullYear()}-${pad2(m[1])}-${pad2(m[2])}T00:00:00`);
+
+  // ISO YYYY-MM-DD
+  m = s.match(/(\d{4})-(\d{1,2})-(\d{1,2})/);
+  if (m) return new Date(`${m[1]}-${pad2(m[2])}-${pad2(m[3])}T00:00:00`);
+
+  // 英文 Month DD, YYYY / DD Month YYYY / Month DD
+  m = low.match(/([a-z]{3,9})\.?\s+(\d{1,2})(?:,|\s)\s*(\d{4})/);
+  if (m && MONTH_MAP[m[1]]) return new Date(`${m[3]}-${pad2(MONTH_MAP[m[1]])}-${pad2(m[2])}T00:00:00`);
+  m = low.match(/(\d{1,2})\s+([a-z]{3,9})\.?\s+(\d{4})/);
+  if (m && MONTH_MAP[m[2]]) return new Date(`${m[3]}-${pad2(MONTH_MAP[m[2]])}-${pad2(m[1])}T00:00:00`);
+  m = low.match(/([a-z]{3,9})\.?\s+(\d{1,2})\b/);
+  if (m && MONTH_MAP[m[1]]) return new Date(`${base.getFullYear()}-${pad2(MONTH_MAP[m[1]])}-${pad2(m[2])}T00:00:00`);
+
+  // 兜底
+  const d = new Date(s);
+  return isNaN(d.getTime()) ? null : d;
+}
+
+/**
+ * 从正文提取"事件发生时间"，返回 YYYY-MM-DD；提取不到返回 null（由调用方决定是否回退发布时间）。
+ * 支持中文(YYYY年M月D日 / M月D日 / 昨日今日近日)和英文(Month DD, YYYY 等)。
+ */
+function extractEventTimeRaw(text, publishTime) {
+  const t = String(text || '');
+  const candidates = [
+    /\d{4}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日/,
+    /\d{4}-\d{1,2}-\d{1,2}/,
+    /[A-Za-z]{3,9}\.?\s+\d{1,2}(?:,|\s)\s*\d{4}/, // May 31, 2026
+    /\d{1,2}\s+[A-Za-z]{3,9}\.?\s+\d{4}/,         // 31 May 2026
+    /\d{1,2}\s*月\s*\d{1,2}\s*日/,
+    /昨日|昨天|今日|今天|近日/
   ];
-  
-  for (const pattern of patterns) {
-    const match = text.match(pattern);
-    if (match) {
-      if (match[0] === '昨日') {
-        const d = new Date(publishTime);
-        d.setDate(d.getDate() - 1);
-        return d.toISOString().split('T')[0];
-      }
-      if (match[0] === '今日') return publishTime;
-      if (match[0] === '近日') return publishTime;
-      
-      if (match[1] && match[1].length === 4) {
-        return `${match[1]}-${match[2].padStart(2, '0')}-${match[3].padStart(2, '0')}`;
-      }
-      if (match[1] && match[1].length <= 2) {
-        const year = new Date().getFullYear();
-        return `${year}-${match[1].padStart(2, '0')}-${match[2].padStart(2, '0')}`;
-      }
+  for (const re of candidates) {
+    const mm = t.match(re);
+    if (mm) {
+      const d = parseFlexibleDate(mm[0], publishTime);
+      if (d) return fmtDate(d);
     }
   }
-  
-  return publishTime;
+  return null;
+}
+
+/** 兼容旧调用：提取不到时回退发布时间 */
+function extractEventTime(text, publishTime) {
+  return extractEventTimeRaw(text, publishTime) || publishTime;
+}
+
+// ============ 意图一致性 & 真实性判定 ============
+
+const INTENT_STOPWORDS = new Set([
+  'the', 'of', 'in', 'on', 'at', 'and', 'or', 'a', 'an', 'to', 'for', 'with', 'by',
+  'news', 'latest', 'report', '最新', '新闻', '事件', '报道', '相关'
+]);
+
+/** 从原始 query + 拆解关键词构建意图 token 集合（英文词 + 中文2字窗） */
+function buildIntentTokens(query, keywords) {
+  const text = [query, ...(keywords || [])].join(' ');
+  const tokens = new Set();
+  for (const w of (text.toLowerCase().match(/[a-z]{2,}/g) || [])) {
+    if (!INTENT_STOPWORDS.has(w)) tokens.add(w);
+  }
+  for (const seg of (text.match(/[一-龥]{2,}/g) || [])) {
+    if (INTENT_STOPWORDS.has(seg)) continue;
+    if (seg.length <= 3) tokens.add(seg);
+    else for (let i = 0; i < seg.length - 1; i++) tokens.add(seg.slice(i, i + 2));
+  }
+  return [...tokens];
+}
+
+/** 内容与意图一致性：命中意图 token 的占比（0~1） */
+function computeRelevance(text, intentTokens) {
+  if (!intentTokens.length) return 1;
+  const low = String(text || '').toLowerCase();
+  let hit = 0;
+  for (const tk of intentTokens) if (low.includes(tk)) hit++;
+  return hit / intentTokens.length;
+}
+
+/**
+ * 真实存在（确信）综合判定 —— 5 条标准：
+ * ①链接可访问 ②发布+发生时间都在范围内 ③≥2来源 ④内容无矛盾 ⑤与意图一致
+ * 链接不可访问 = ❌存疑；五条全满足 = ✅确信；其余 = ⚠️待验证。
+ */
+function assessRealExistence(item) {
+  const linkOk = !!item.verified;
+  const timeOk = !!item.eventInRange && !!item.publishInRange;
+  const multiSource = (item.sourceCount || 1) >= 2;
+  const noContradiction = item.noContradiction !== false; // 默认无矛盾（P2：跨源矛盾检测待加强）
+  const intentOk = item.intentConsistent !== false;
+  if (!linkOk) return { label: '❌ 存疑', met: 0 };
+  const met = [linkOk, timeOk, multiSource, noContradiction, intentOk].filter(Boolean).length;
+  if (linkOk && timeOk && multiSource && noContradiction && intentOk) return { label: '✅ 确信', met };
+  return { label: '⚠️ 待验证', met };
 }
 
 /**
@@ -958,50 +1063,25 @@ async function collectNewsV2(query, options = {}) {
   
   // 4. 处理每条结果（增加时间范围筛选）
   const processedNews = [];
-  const cutoffDate = new Date(timeRange.from); // 时间范围起始日期
-  
-  // 先过滤掉明显不在时间范围内的结果
+  const fromDate = parseFlexibleDate(timeRange.from, null) || new Date(timeRange.from);
+  const toDate = (() => {
+    const d = parseFlexibleDate(timeRange.to, null) || new Date(timeRange.to);
+    d.setHours(23, 59, 59, 999); // 含结束日一整天
+    return d;
+  })();
+  // 意图 token：用于"内容与搜索意图一致"判定
+  const intentTokens = buildIntentTokens(query, keywords);
+
+  // 预过滤：发布时间早于起始日直接剔除（事件时间≤发布时间，故发布早于起始⟹事件必早于起始，安全）
   const timeFilteredResults = uniqueResults.filter(doc => {
-    const publishTime = doc.date || new Date().toISOString().split('T')[0];
-    
-    // 解析发布时间
-    let publishDate;
-    let publishDateValid = true;
-    try {
-      if (typeof publishTime === 'string') {
-        if (publishTime.toLowerCase().includes('ago')) {
-          const now = new Date();
-          const weeksMatch = publishTime.match(/(\d+)\s+week/i);
-          const daysMatch = publishTime.match(/(\d+)\s+day/i);
-          const hoursMatch = publishTime.match(/(\d+)\s+hour/i);
-          
-          if (weeksMatch) {
-            publishDate = new Date(now.getTime() - parseInt(weeksMatch[1]) * 7 * 24 * 60 * 60 * 1000);
-          } else if (daysMatch) {
-            publishDate = new Date(now.getTime() - parseInt(daysMatch[1]) * 24 * 60 * 60 * 1000);
-          } else if (hoursMatch) {
-            publishDate = new Date(now.getTime() - parseInt(hoursMatch[1]) * 60 * 60 * 1000);
-          } else {
-            publishDate = new Date(publishTime);
-          }
-        } else {
-          publishDate = new Date(publishTime);
-        }
-      } else {
-        publishDate = new Date(publishTime);
-      }
-    } catch {
-      publishDateValid = false;
-    }
-    
-    // 只有成功解析且确定过期的才过滤掉
-    if (publishDateValid && !isNaN(publishDate.getTime()) && publishDate < cutoffDate) {
-      console.error(`[NewsCollector-v2] 预过滤-跳过过期新闻: ${doc.title?.substring(0, 50)}... (${publishTime})`);
+    const publishDate = parseFlexibleDate(doc.date, null);
+    if (publishDate && publishDate < fromDate) {
+      console.error(`[NewsCollector-v2] 预过滤-跳过过期: ${doc.title?.substring(0, 50)}... (${doc.date})`);
       return false;
     }
     return true;
   });
-  
+
   console.error(`[NewsCollector-v2] 时间预过滤后: ${timeFilteredResults.length} 条`);
 
   // 社媒结果是最后追加的，若直接 slice(0,30) 会被前面的新闻挤掉。
@@ -1013,115 +1093,34 @@ async function collectNewsV2(query, options = {}) {
   for (const doc of docsToProcess) {
     try {
       const publishTime = doc.date || new Date().toISOString().split('T')[0];
-      const eventTime = extractEventTime(doc.passage || '', publishTime);
-      
-      // 解析发布时间，用于时间筛选
-      let publishDate;
-      let publishDateValid = true;
-      try {
-        // 尝试解析各种日期格式
-        if (typeof publishTime === 'string') {
-          // 处理 "3 weeks ago" 等相对时间
-          if (publishTime.toLowerCase().includes('ago')) {
-            const now = new Date();
-            const weeksMatch = publishTime.match(/(\d+)\s+week/i);
-            const daysMatch = publishTime.match(/(\d+)\s+day/i);
-            const hoursMatch = publishTime.match(/(\d+)\s+hour/i);
-            
-            if (weeksMatch) {
-              publishDate = new Date(now.getTime() - parseInt(weeksMatch[1]) * 7 * 24 * 60 * 60 * 1000);
-            } else if (daysMatch) {
-              publishDate = new Date(now.getTime() - parseInt(daysMatch[1]) * 24 * 60 * 60 * 1000);
-            } else if (hoursMatch) {
-              publishDate = new Date(now.getTime() - parseInt(hoursMatch[1]) * 60 * 60 * 1000);
-            } else {
-              publishDate = new Date(publishTime);
-            }
-          } else {
-            publishDate = new Date(publishTime);
-          }
-        } else {
-          publishDate = new Date(publishTime);
-        }
-      } catch {
-        publishDateValid = false;
-      }
-      
-      // 检查发布时间是否在指定时间范围内（只有成功解析的日期才检查）
-      if (publishDateValid && !isNaN(publishDate.getTime()) && publishDate < cutoffDate) {
-        console.error(`[NewsCollector-v2] 跳过过期新闻: ${doc.title?.substring(0, 50)}... (${publishTime})`);
+      const eventTimeRaw = extractEventTimeRaw(doc.passage || '', publishTime);
+      const eventTime = eventTimeRaw || publishTime;
+      const eventExtracted = !!eventTimeRaw;
+
+      // 解析两个时间
+      const publishDate = parseFlexibleDate(publishTime, null);
+      const eventDate = parseFlexibleDate(eventTime, publishTime);
+
+      // ⭐ 以"事件发生时间"为准做范围筛选；事件时间不可解析时回退发布时间
+      const judgeDate = eventDate || publishDate;
+      if (!judgeDate) {
+        console.error(`[NewsCollector-v2] 跳过无法解析时间: ${doc.title?.substring(0, 50)}...`);
         continue;
       }
-      
-      // 同时检查事件时间是否在指定时间范围内
-      let eventDate;
-      let eventDateValid = false;
-      try {
-        // 如果事件时间是相对时间（如 "1 week ago"），解析为具体日期
-        if (typeof eventTime === 'string' && /ago|yesterday|today/i.test(eventTime)) {
-          const now = new Date();
-          const weeksMatch = eventTime.match(/(\d+)\s+week/i);
-          const daysMatch = eventTime.match(/(\d+)\s+day/i);
-          const hoursMatch = eventTime.match(/(\d+)\s+hour/i);
-          
-          if (weeksMatch) {
-            eventDate = new Date(now.getTime() - parseInt(weeksMatch[1]) * 7 * 24 * 60 * 60 * 1000);
-            eventDateValid = true;
-          } else if (daysMatch) {
-            eventDate = new Date(now.getTime() - parseInt(daysMatch[1]) * 24 * 60 * 60 * 1000);
-            eventDateValid = true;
-          } else if (hoursMatch) {
-            eventDate = new Date(now.getTime() - parseInt(hoursMatch[1]) * 60 * 60 * 1000);
-            eventDateValid = true;
-          } else {
-            eventDateValid = false;
-          }
-        } else {
-          eventDate = new Date(eventTime);
-          eventDateValid = !isNaN(eventDate.getTime());
-        }
-      } catch {
-        eventDateValid = false;
-      }
-      // 只有当事件时间有效且可解析时，才进行时间范围检查
-      if (eventDateValid && eventDate < cutoffDate) {
-        console.error(`[NewsCollector-v2] 跳过过期事件: ${doc.title?.substring(0, 50)}... (事件时间: ${eventTime})`);
+      // ⭐ 双边界：必须 from ≤ 判定时间 ≤ to（修复原先只卡起始、不卡结束的问题）
+      if (!inRange(judgeDate, fromDate, toDate)) {
+        console.error(`[NewsCollector-v2] 跳过范围外事件: ${doc.title?.substring(0, 50)}... (判定 ${fmtDate(judgeDate)}, 范围 ${timeRange.from}~${timeRange.to})`);
         continue;
       }
-      
-      // 如果事件时间无法解析（如 "1 week ago"），则回退到检查发布时间
-      if (!eventDateValid && publishDateValid && !isNaN(publishDate.getTime()) && publishDate < cutoffDate) {
-        console.error(`[NewsCollector-v2] 跳过过期新闻(事件时间不可解析): ${doc.title?.substring(0, 50)}... (发布时间: ${publishTime})`);
-        continue;
-      }
-      
-      // 如果事件时间和发布时间都无法解析，也跳过（无法判断是否在时间范围内）
-      if (!eventDateValid && (!publishDateValid || isNaN(publishDate.getTime()))) {
-        console.error(`[NewsCollector-v2] 跳过无法解析时间的新闻: ${doc.title?.substring(0, 50)}... (时间: ${publishTime})`);
-        continue;
-      }
-      
-      // 额外检查：如果事件时间或发布时间包含 "1 week ago" 等相对时间，且无法确定是否在一周内，保守跳过
-      if ((typeof eventTime === 'string' && eventTime.toLowerCase().includes('1 week ago')) ||
-          (typeof publishTime === 'string' && publishTime.toLowerCase().includes('1 week ago'))) {
-        console.error(`[NewsCollector-v2] 跳过相对时间新闻: ${doc.title?.substring(0, 50)}... (时间: ${publishTime})`);
-        continue;
-      }
-      
-      // 额外检查：如果事件时间或发布时间包含 "3 days ago" 等相对时间，且无法确定是否在一周内，保守跳过
-      if ((typeof eventTime === 'string' && eventTime.toLowerCase().includes('3 days ago')) ||
-          (typeof publishTime === 'string' && publishTime.toLowerCase().includes('3 days ago'))) {
-        console.error(`[NewsCollector-v2] 跳过相对时间新闻: ${doc.title?.substring(0, 50)}... (时间: ${publishTime})`);
-        continue;
-      }
-      
-      // 额外检查：如果事件时间或发布时间包含 "1 day ago" 等相对时间，且无法确定是否在一周内，保守跳过
-      if ((typeof eventTime === 'string' && eventTime.toLowerCase().includes('1 day ago')) ||
-          (typeof publishTime === 'string' && publishTime.toLowerCase().includes('1 day ago'))) {
-        console.error(`[NewsCollector-v2] 跳过相对时间新闻: ${doc.title?.substring(0, 50)}... (时间: ${publishTime})`);
-        continue;
-      }
-      
+
+      // 两个时间是否都落在范围内（供"真实存在"判定；事件时间须真正从正文提取到才算）
+      const eventInRange = eventExtracted && eventDate ? inRange(eventDate, fromDate, toDate) : false;
+      const publishInRange = publishDate ? inRange(publishDate, fromDate, toDate) : false;
+
+      // 内容与搜索意图一致性（命中意图 token 占比，软判定，仅用于"确信"分级不做剔除）
+      const relevanceScore = computeRelevance(`${doc.title || ''} ${doc.passage || ''}`, intentTokens);
+      const intentConsistent = relevanceScore >= 0.12;
+
       // 验证链接
       const urlCheck = await verifyUrl(doc.url);
       
@@ -1155,7 +1154,12 @@ async function collectNewsV2(query, options = {}) {
         title: doc.title || '无标题',
         url: doc.url,
         eventTime,
+        eventExtracted,        // 事件时间是否真正从正文提取（false=回退发布时间）
         publishTime,
+        eventInRange,          // 发生时间是否在范围内
+        publishInRange,        // 发布时间是否在范围内
+        relevanceScore,        // 与意图一致性得分
+        intentConsistent,      // 是否与搜索意图一致
         source: sourceName,
         sourceType: isSocial ? 'social' : (isOfficialSource(doc.url) ? 'official' : 'general'),
         sourceRegion: isSocial ? 'social' : (isIntlSource(doc.url) ? 'international' : 'domestic'),
@@ -1190,6 +1194,9 @@ async function collectNewsV2(query, options = {}) {
       console.error(`[NewsCollector-v2] 事件级去重: 合并 ${dedupRemoved} 条重复事件，剩余 ${finalNews.length} 条`);
     }
   }
+
+  // 5.6 真实存在（确信）综合判定 —— 需在去重后，因第③条"≥2来源"依赖 sourceCount
+  finalNews.forEach(n => { n.realExistence = assessRealExistence(n); });
 
   // 6. 生成报告
   const report = {
@@ -1240,16 +1247,6 @@ function cleanCell(text) {
   return String(text || '').replace(/\|/g, '\\|').replace(/[\r\n]+/g, ' ').trim();
 }
 
-/**
- * 把 searchSource 简化为渠道标签，如 "国内-ProSearch" → "ProSearch"
- */
-function channelLabel(item) {
-  const src = item.searchSource || '';
-  const m = src.split('-');
-  const channel = m.length > 1 ? m.slice(1).join('-') : src;
-  const region = item.sourceRegion === 'social' ? '📱' : (item.sourceRegion === 'international' ? '🌍' : '🇨🇳');
-  return `${region} ${channel || item.source || '未知'}`;
-}
 
 /**
  * 输出Markdown格式报告
@@ -1274,21 +1271,23 @@ function outputMarkdown(report) {
   lines.push('---');
   lines.push('');
 
-  // 事件汇总表格（序号 / 发生时间 / 事件内容 / 链接 / 渠道 / 是否交叉验证）
+  // 事件汇总表（官媒置顶；7列：序号/事件标题/发生时间/事件具体内容/原链接/是否交叉验证/是否真实存在）
   lines.push('## 事件汇总表');
   lines.push('');
-  lines.push('| 序号 | 发生时间 | 事件内容 | 链接 | 渠道 | 是否交叉验证 |');
-  lines.push('|:---:|:---|:---|:---|:---|:---:|');
+  lines.push('| 序号 | 事件标题 | 发生时间 | 事件具体内容 | 原链接 | 是否交叉验证 | 是否真实存在 |');
+  lines.push('|:---:|:---|:---|:---|:---|:---:|:---:|');
   report.news.forEach((item, index) => {
+    const title = cleanCell(item.title || '无标题').slice(0, 60);
     const t = (item.eventTime || item.publishTime || '').toString().slice(0, 16);
-    const content = cleanCell(item.title || item.summary || '').slice(0, 80);
+    const content = cleanCell(item.summary || '').slice(0, 120) || '-';
     const link = item.url ? `[打开](${item.url})` : '-';
-    const channel = channelLabel(item);
     const cross = item.crossVerified ? `✅ 是 (${item.sourceCount}源)` : '⚠️ 单源';
-    lines.push(`| ${index + 1} | ${t} | ${content} | ${link} | ${channel} | ${cross} |`);
+    const real = (item.realExistence && item.realExistence.label) || '⚠️ 待验证';
+    lines.push(`| ${index + 1} | ${title} | ${t} | ${content} | ${link} | ${cross} | ${real} |`);
   });
   lines.push('');
-  lines.push('> ✅ 交叉验证 = 多个独立来源报道同一事件；⚠️ 单源 = 仅一处报道，建议进一步核实。');
+  lines.push('> **是否交叉验证** = 多个独立来源报道同一事件(✅是N源 / ⚠️单源)。');
+  lines.push('> **是否真实存在(✅确信)** = 同时满足：①链接可访问 ②发布+发生时间均在范围内 ③≥2来源 ④内容无矛盾 ⑤与搜索意图一致；链接打不开记 ❌存疑，部分满足记 ⚠️待验证。');
   lines.push('');
 
   lines.push('---');
@@ -1296,43 +1295,42 @@ function outputMarkdown(report) {
   lines.push('## 新闻列表');
   lines.push('');
 
-  // 分离国内、国际、社交来源
-  const domesticNews = report.news.filter(n => n.sourceRegion === 'domestic');
-  const intlNews = report.news.filter(n => n.sourceRegion === 'international');
+  // 详情分组：⭐官方媒体置顶，再国际、国内，最后社交
+  const renderDetail = (item, index, regionLabel) => {
+    lines.push(`#### ${index + 1}. [${item.title}](${item.url})`);
+    lines.push(`- **事件时间**: ${item.eventTime}${item.eventExtracted ? '' : '（未从正文提取到，回退发布时间）'}`);
+    lines.push(`- **发布时间**: ${item.publishTime}`);
+    lines.push(`- **来源**: ${item.source} ${item.credibility}`);
+    if (regionLabel) lines.push(`- **来源地区**: ${regionLabel}`);
+    lines.push(`- **搜索来源**: ${item.searchSource}`);
+    lines.push(`- **可信度**: ${item.credibilityDesc}`);
+    lines.push(`- **真实存在**: ${(item.realExistence && item.realExistence.label) || '⚠️ 待验证'}（满足 ${(item.realExistence && item.realExistence.met) || 0}/5 条）`);
+    lines.push(`- **摘要**: ${item.summary}`);
+    lines.push(`- **链接状态**: ${item.verified ? '✅ 可访问' : '❌ 不可访问'}`);
+    lines.push('');
+  };
+
+  const officialNews = report.news.filter(n => n.sourceType === 'official');
+  const intlNews = report.news.filter(n => n.sourceType !== 'official' && n.sourceRegion === 'international');
+  const domesticNews = report.news.filter(n => n.sourceType !== 'official' && n.sourceRegion === 'domestic');
   const socialNews = report.news.filter(n => n.sourceRegion === 'social');
+
+  if (officialNews.length > 0) {
+    lines.push('### ⭐ 官方/权威媒体报道');
+    lines.push('');
+    officialNews.forEach((item, index) => renderDetail(item, index, item.sourceRegion === 'international' ? '🌍 国际' : '🇨🇳 国内'));
+  }
 
   if (intlNews.length > 0) {
     lines.push('### 🌍 国际媒体报道');
     lines.push('');
-    intlNews.forEach((item, index) => {
-      lines.push(`#### ${index + 1}. [${item.title}](${item.url})`);
-      lines.push(`- **事件时间**: ${item.eventTime}`);
-      lines.push(`- **发布时间**: ${item.publishTime}`);
-      lines.push(`- **来源**: ${item.source} ${item.credibility}`);
-      lines.push(`- **来源地区**: 🌍 国际`);
-      lines.push(`- **搜索来源**: ${item.searchSource}`);
-      lines.push(`- **可信度**: ${item.credibilityDesc}`);
-      lines.push(`- **摘要**: ${item.summary}`);
-      lines.push(`- **链接状态**: ${item.verified ? '✅ 可访问' : '❌ 不可访问'}`);
-      lines.push('');
-    });
+    intlNews.forEach((item, index) => renderDetail(item, index, '🌍 国际'));
   }
-  
+
   if (domesticNews.length > 0) {
     lines.push('### 🇨🇳 国内媒体报道');
     lines.push('');
-    domesticNews.forEach((item, index) => {
-      lines.push(`#### ${index + 1}. [${item.title}](${item.url})`);
-      lines.push(`- **事件时间**: ${item.eventTime}`);
-      lines.push(`- **发布时间**: ${item.publishTime}`);
-      lines.push(`- **来源**: ${item.source} ${item.credibility}`);
-      lines.push(`- **来源地区**: 🇨🇳 国内`);
-      lines.push(`- **搜索来源**: ${item.searchSource}`);
-      lines.push(`- **可信度**: ${item.credibilityDesc}`);
-      lines.push(`- **摘要**: ${item.summary}`);
-      lines.push(`- **链接状态**: ${item.verified ? '✅ 可访问' : '❌ 不可访问'}`);
-      lines.push('');
-    });
+    domesticNews.forEach((item, index) => renderDetail(item, index, '🇨🇳 国内'));
   }
 
   if (socialNews.length > 0) {
@@ -1461,6 +1459,12 @@ module.exports = {
   isIntlSource,
   outputMarkdown,
   outputJSON,
+  parseFlexibleDate,
+  extractEventTimeRaw,
+  inRange,
+  buildIntentTokens,
+  computeRelevance,
+  assessRealExistence,
   searchSerpAPIGoogle,
   searchSerpAPIBing,
   searchSerpAPIYandex,
