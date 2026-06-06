@@ -27,11 +27,13 @@ const CONFIG = {
   // SerpAPI密钥（Google/Bing/Yandex搜索）
   serpApiKey: 'b1afe84dc36b6eaf8dd52b161d37cbff76199ba74b931ec811f0ef629dc1bcf9',
 
-  // Apify 社媒搜索（X/Twitter）。Token 从环境变量 APIFY_TOKEN 读取，绝不硬编码。
+  // Apify 社媒搜索（X/Twitter + Facebook）。Token 从环境变量 APIFY_TOKEN 读取，绝不硬编码。
   apify: {
-    actorX: 'danek~twitter-scraper-ppr', // 免费版 API 可用（免费用户单次上限 20 条）
-    freeMaxItems: 20,                    // danek 对免费用户的单次上限
-    maxKeywords: 3                       // 社媒按量计费，只取前 N 个关键词控制成本
+    actorX: 'danek~twitter-scraper-ppr',   // 免费版 API 可用（免费用户单次上限 20 条）
+    freeMaxItems: 20,                      // X danek 对免费用户的单次上限
+    actorFB: 'danek~facebook-search-ppr',  // 免费版 API 可用（免费用户单次上限 5 条）
+    freeMaxItemsFB: 5,                     // Facebook danek 对免费用户的单次上限
+    maxKeywords: 3                         // 社媒按量计费，只取前 N 个关键词控制成本
   },
 
   // 默认时间范围（天）
@@ -376,6 +378,51 @@ async function searchApifyX(keyword, options = {}) {
 }
 
 /**
+ * 使用 Apify (danek/facebook-search-ppr) 搜索 Facebook 公开帖子。
+ * 支持原生 start_date/end_date 日期过滤；Token 从环境变量 APIFY_TOKEN 读取。
+ * 返回统一结构 {title, url, site, passage, date}，与其他搜索源一致。
+ */
+async function searchApifyFB(keyword, options = {}) {
+  const token = process.env.APIFY_TOKEN;
+  if (!token) {
+    throw new Error('未设置 APIFY_TOKEN 环境变量，跳过社媒搜索');
+  }
+
+  const maxItems = Math.min(options.maxItems || CONFIG.apify.freeMaxItemsFB, CONFIG.apify.freeMaxItemsFB);
+  const url = `https://api.apify.com/v2/acts/${CONFIG.apify.actorFB}/run-sync-get-dataset-items?token=${token}`;
+  const input = { query: keyword, search_type: 'posts', max_posts: maxItems, recent_posts: true };
+  if (options.from) input.start_date = options.from; // Facebook actor 原生日期过滤
+  if (options.to) input.end_date = options.to;
+
+  const items = await httpsPostJSON(url, input);
+  if (!Array.isArray(items)) {
+    const msg = items && items.error ? items.error.message : '未知错误';
+    throw new Error(`Apify FB 返回异常: ${msg}`);
+  }
+
+  return items
+    .filter(it => it && it.post_id) // 过滤占位/空对象
+    .map(it => {
+      const author = (it.author && it.author.name) || it.author_title || 'Facebook';
+      const text = it.message || '';
+      // timestamp 是 Unix 秒，转 ISO 日期
+      let date = new Date().toISOString();
+      if (it.timestamp) {
+        const ms = typeof it.timestamp === 'number' ? it.timestamp * 1000 : Date.parse(it.timestamp);
+        if (!isNaN(ms)) date = new Date(ms).toISOString();
+      }
+      return {
+        title: text.replace(/\s+/g, ' ').slice(0, 60) || `${author} 的帖子`,
+        url: it.url || '',
+        site: `${author} (FB)`,
+        passage: text,
+        date,
+        searchEngine: 'Facebook'
+      };
+    });
+}
+
+/**
  * 使用NewsAPI进行国际新闻搜索
  */
 async function searchNewsAPI(keyword, options = {}) {
@@ -574,6 +621,71 @@ function getTimeRange(days) {
     to: now.toISOString().split('T')[0],
     freshness: days <= 1 ? '24h' : days <= 7 ? '7d' : days <= 30 ? '30d' : '1y'
   };
+}
+
+/**
+ * 计算文本指纹：去掉 URL、@提及、#话题、标点和空白，统一小写。
+ * 用于事件级去重——多个账号转发同一事件时文本高度相似。
+ */
+function textSignature(text) {
+  return String(text || '')
+    .toLowerCase()
+    .replace(/https?:\/\/\S+/g, '')   // 去 URL
+    .replace(/[@#][\w一-龥]+/g, '') // 去 @提及 / #话题
+    .replace(/[\s\p{P}\p{S}]+/gu, '')  // 去空白 + 标点 + 符号
+    .slice(0, 200);                    // 只取前 200 字符比较，足够区分事件
+}
+
+/**
+ * 字符 trigram 集合（用于 Jaccard 相似度）
+ */
+function trigramSet(s) {
+  const set = new Set();
+  for (let i = 0; i < s.length - 2; i++) set.add(s.slice(i, i + 3));
+  return set;
+}
+
+/**
+ * 两个 trigram 集合的 Jaccard 相似度（交集/并集）
+ */
+function jaccard(a, b) {
+  if (a.size === 0 || b.size === 0) return 0;
+  let inter = 0;
+  for (const g of a) if (b.has(g)) inter++;
+  return inter / (a.size + b.size - inter);
+}
+
+/**
+ * 事件级去重：相似度超过阈值的视为同一事件，保留排序靠前(可信度更高)的那条。
+ * 输入应已按可信度排序，保证保留的是最权威版本。
+ * 副作用：被多条重复命中的保留项会标记 crossVerified=true（多源报道同一事件 = 已交叉验证），
+ * 并记录 sourceCount（报道该事件的不同来源数）。
+ */
+function dedupeByEvent(news, threshold = 0.72) {
+  const kept = [];
+  const keptGrams = [];
+  let removed = 0;
+  for (const item of news) {
+    const sig = textSignature(item.summary || item.title);
+    if (sig.length < 8) { kept.push(item); keptGrams.push(null); continue; } // 太短不参与相似度判断
+    const grams = trigramSet(sig);
+    let dupIdx = -1;
+    for (let i = 0; i < keptGrams.length; i++) {
+      if (keptGrams[i] && jaccard(grams, keptGrams[i]) >= threshold) { dupIdx = i; break; }
+    }
+    if (dupIdx >= 0) {
+      // 命中已保留事件：标记为交叉验证，累加来源数
+      removed++;
+      const master = kept[dupIdx];
+      master.crossVerified = true;
+      master.sourceCount = (master.sourceCount || 1) + 1;
+      continue;
+    }
+    item.sourceCount = item.sourceCount || 1;
+    kept.push(item);
+    keptGrams.push(grams);
+  }
+  return { news: kept, removed };
 }
 
 // ============ 核心功能 ============
@@ -782,6 +894,7 @@ async function collectNewsV2(query, options = {}) {
         keywords.map(k => k.split(/\s+/).slice(0, 2).join(' '))
       )].slice(0, options.socialMaxKeywords || CONFIG.apify.maxKeywords);
       for (const keyword of socialKeywords) {
+        // X/Twitter
         console.error(`[NewsCollector-v2] X搜索: "${keyword}"`);
         try {
           const xResults = await searchApifyX(keyword, {
@@ -800,6 +913,29 @@ async function collectNewsV2(query, options = {}) {
           console.error(`[NewsCollector-v2] X返回 ${xResults.length} 条`);
         } catch (err) {
           console.error(`[NewsCollector-v2] X搜索失败:`, err.message);
+        }
+        await new Promise(r => setTimeout(r, 1000));
+
+        // Facebook
+        console.error(`[NewsCollector-v2] FB搜索: "${keyword}"`);
+        try {
+          const fbResults = await searchApifyFB(keyword, {
+            from: timeRange.from,
+            to: timeRange.to,
+            maxItems: options.socialMaxFB || CONFIG.apify.freeMaxItemsFB
+          });
+          allResults.push(...fbResults.map(item => ({
+            title: item.title,
+            url: item.url,
+            site: item.site,
+            passage: item.passage,
+            date: item.date,
+            searchKeyword: keyword,
+            searchSource: '社交-Facebook'
+          })));
+          console.error(`[NewsCollector-v2] FB返回 ${fbResults.length} 条`);
+        } catch (err) {
+          console.error(`[NewsCollector-v2] FB搜索失败:`, err.message);
         }
         await new Promise(r => setTimeout(r, 1000));
       }
@@ -1041,7 +1177,19 @@ async function collectNewsV2(query, options = {}) {
     }
     return new Date(b.publishTime) - new Date(a.publishTime);
   });
-  
+
+  // 5.5 事件级去重：合并多账号转发的同一事件，保留可信度最高的版本（可用 --no-event-dedup 关闭）
+  let dedupRemoved = 0;
+  let finalNews = processedNews;
+  if (options.eventDedup !== false) {
+    const result = dedupeByEvent(processedNews);
+    finalNews = result.news;
+    dedupRemoved = result.removed;
+    if (dedupRemoved > 0) {
+      console.error(`[NewsCollector-v2] 事件级去重: 合并 ${dedupRemoved} 条重复事件，剩余 ${finalNews.length} 条`);
+    }
+  }
+
   // 6. 生成报告
   const report = {
     topic: query,
@@ -1054,13 +1202,14 @@ async function collectNewsV2(query, options = {}) {
     },
     totalFound: allResults.length,
     uniqueCount: uniqueResults.length,
-    verifiedCount: processedNews.filter(n => n.verified).length,
-    domesticCount: processedNews.filter(n => n.sourceRegion === 'domestic').length,
-    intlCount: processedNews.filter(n => n.sourceRegion === 'international').length,
-    socialCount: processedNews.filter(n => n.sourceRegion === 'social').length,
-    news: processedNews,
-    summary: generateSummary(processedNews),
-    notes: options.enableSocial ? '已集成NewsAPI国际搜索 + Apify社媒搜索(X/Twitter)' : '已集成NewsAPI国际搜索'
+    eventDedupRemoved: dedupRemoved,
+    verifiedCount: finalNews.filter(n => n.verified).length,
+    domesticCount: finalNews.filter(n => n.sourceRegion === 'domestic').length,
+    intlCount: finalNews.filter(n => n.sourceRegion === 'international').length,
+    socialCount: finalNews.filter(n => n.sourceRegion === 'social').length,
+    news: finalNews,
+    summary: generateSummary(finalNews),
+    notes: options.enableSocial ? '已集成NewsAPI国际搜索 + Apify社媒搜索(X/Twitter + Facebook)' : '已集成NewsAPI国际搜索'
   };
   
   return report;
@@ -1084,6 +1233,24 @@ function generateSummary(news) {
 }
 
 /**
+ * 清洗表格单元格内容：转义竖线、去换行（避免破坏 Markdown 表格）
+ */
+function cleanCell(text) {
+  return String(text || '').replace(/\|/g, '\\|').replace(/[\r\n]+/g, ' ').trim();
+}
+
+/**
+ * 把 searchSource 简化为渠道标签，如 "国内-ProSearch" → "ProSearch"
+ */
+function channelLabel(item) {
+  const src = item.searchSource || '';
+  const m = src.split('-');
+  const channel = m.length > 1 ? m.slice(1).join('-') : src;
+  const region = item.sourceRegion === 'social' ? '📱' : (item.sourceRegion === 'international' ? '🌍' : '🇨🇳');
+  return `${region} ${channel || item.source || '未知'}`;
+}
+
+/**
  * 输出Markdown格式报告
  */
 function outputMarkdown(report) {
@@ -1094,7 +1261,7 @@ function outputMarkdown(report) {
   lines.push(`**采集时间**: ${report.collectTime}`);
   lines.push(`**关键词**: ${report.keywords.join(', ')}`);
   lines.push(`**时间范围**: ${report.timeRange.from} ~ ${report.timeRange.to}`);
-  lines.push(`**结果统计**: 找到 ${report.totalFound} 条，去重后 ${report.uniqueCount} 条，已核验 ${report.verifiedCount} 条`);
+  lines.push(`**结果统计**: 找到 ${report.totalFound} 条，URL去重 ${report.uniqueCount} 条，事件去重合并 ${report.eventDedupRemoved || 0} 条，已核验 ${report.verifiedCount} 条`);
   lines.push(`**来源分布**: 国内 ${report.domesticCount} 条 / 国际 ${report.intlCount} 条 / 社交媒体 ${report.socialCount || 0} 条`);
   lines.push('');
   
@@ -1105,9 +1272,29 @@ function outputMarkdown(report) {
   
   lines.push('---');
   lines.push('');
+
+  // 事件汇总表格（序号 / 发生时间 / 事件内容 / 链接 / 渠道 / 是否交叉验证）
+  lines.push('## 事件汇总表');
+  lines.push('');
+  lines.push('| 序号 | 发生时间 | 事件内容 | 链接 | 渠道 | 是否交叉验证 |');
+  lines.push('|:---:|:---|:---|:---|:---|:---:|');
+  report.news.forEach((item, index) => {
+    const t = (item.eventTime || item.publishTime || '').toString().slice(0, 16);
+    const content = cleanCell(item.title || item.summary || '').slice(0, 80);
+    const link = item.url ? `[打开](${item.url})` : '-';
+    const channel = channelLabel(item);
+    const cross = item.crossVerified ? `✅ 是 (${item.sourceCount}源)` : '⚠️ 单源';
+    lines.push(`| ${index + 1} | ${t} | ${content} | ${link} | ${channel} | ${cross} |`);
+  });
+  lines.push('');
+  lines.push('> ✅ 交叉验证 = 多个独立来源报道同一事件；⚠️ 单源 = 仅一处报道，建议进一步核实。');
+  lines.push('');
+
+  lines.push('---');
+  lines.push('');
   lines.push('## 新闻列表');
   lines.push('');
-  
+
   // 分离国内、国际、社交来源
   const domesticNews = report.news.filter(n => n.sourceRegion === 'domestic');
   const intlNews = report.news.filter(n => n.sourceRegion === 'international');
@@ -1212,14 +1399,17 @@ async function main() {
   const includeLocal = params['include-local'] !== 'false';
   const enableSocial = params['social'] === 'true' || params['enable-social'] === 'true';
   const socialMax = parseInt(params['social-max']) || CONFIG.apify.freeMaxItems;
+  const socialMaxFB = parseInt(params['social-max-fb']) || CONFIG.apify.freeMaxItemsFB;
   const socialMaxKeywords = parseInt(params['social-keywords']) || CONFIG.apify.maxKeywords;
+  const eventDedup = params['no-event-dedup'] !== 'true';
   
   if (!query) {
     console.error('Usage: node collector-v2.cjs --query="搜索主题" [--days=7] [--format=markdown|json] [--social]');
     console.error('');
     console.error('选项:');
-    console.error('  --social              开启社媒搜索(X/Twitter, 需 APIFY_TOKEN 环境变量, 按量计费)');
-    console.error('  --social-max=20       社媒每个关键词最多抓取条数(免费版上限20)');
+    console.error('  --social              开启社媒搜索(X/Twitter + Facebook, 需 APIFY_TOKEN 环境变量, 按量计费)');
+    console.error('  --social-max=20       X每个关键词最多抓取条数(免费版上限20)');
+    console.error('  --social-max-fb=5     Facebook每个关键词最多抓取条数(免费版上限5)');
     console.error('  --social-keywords=3   社媒搜索使用前N个关键词(控制成本)');
     console.error('');
     console.error('示例:');
@@ -1238,7 +1428,9 @@ async function main() {
       includeLocal,
       enableSocial,
       socialMax,
-      socialMaxKeywords
+      socialMaxFB,
+      socialMaxKeywords,
+      eventDedup
     });
     
     if (format === 'json') {
@@ -1271,5 +1463,7 @@ module.exports = {
   searchSerpAPIBing,
   searchSerpAPIYandex,
   searchApifyX,
+  searchApifyFB,
+  dedupeByEvent,
   CONFIG
 };

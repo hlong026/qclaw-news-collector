@@ -34,6 +34,7 @@ metadata:
 | 国际 | Bing (SerpAPI) | 英文 | Bing搜索 |
 | 国际 | Yandex (SerpAPI) | 英文 | 俄语区补充 |
 | 社交 | X/Twitter (Apify) | 中/英 | 社媒爆料，默认关闭，需 `--social` + `APIFY_TOKEN` |
+| 社交 | Facebook (Apify) | 中/英 | 社媒帖子，原生日期过滤，默认关闭，需 `--social` + `APIFY_TOKEN` |
 
 ### 媒体来源识别
 
@@ -112,6 +113,18 @@ node ~/.agents/skills/news-collector/scripts/collector-v2.cjs --query="Africa Ch
 5. **核验输出**：验证链接有效性，输出结构化结果
 
 ## 输出格式
+
+### 事件汇总表（报告顶部）
+
+每份 Markdown 报告顶部会自动生成一个**事件汇总表**，便于快速浏览：
+
+| 序号 | 发生时间 | 事件内容 | 链接 | 渠道 | 是否交叉验证 |
+|:---:|:---|:---|:---|:---|:---:|
+| 1 | 2026-05-31 | 缅北边境爆炸致55死含3名中国公民 | [打开](...) | 📱 X/Twitter | ✅ 是 (3源) |
+| 2 | 2026-06-03 | 柬埔寨麻将机抓25名中国公民 | [打开](...) | 📱 Facebook | ⚠️ 单源 |
+
+- **是否交叉验证**：基于事件级去重——多个独立来源报道同一事件时标 `✅ 是 (N源)`，仅一处报道标 `⚠️ 单源`。
+- **事件级去重**：默认开启，用文本相似度(trigram Jaccard)合并多账号转发的同一事件，保留可信度最高的版本。`--no-event-dedup` 可关闭。
 
 ### Markdown 报告格式
 
@@ -225,7 +238,7 @@ collector-v2.cjs 支持三种搜索源，开箱即用程度如下：
 | 国内 ProSearch | 无需配置 | ✅ | 内置在 QClaw online-search skill 中，随 QClaw 安装自带 |
 | NewsAPI | 需配置密钥 | ⚠️ | 需注册 https://newsapi.org 获取免费 API Key |
 | SerpAPI (Google/Bing) | 需配置密钥 | ⚠️ | 需注册 https://serpapi.com 获取 API Key |
-| Apify X/Twitter 社媒 | 需环境变量 | ⚠️ | 需 `export APIFY_TOKEN`，从 https://console.apify.com/account/integrations 获取；默认关闭，`--social` 开启 |
+| Apify 社媒(X+Facebook) | 需环境变量 | ⚠️ | 需 `export APIFY_TOKEN`，从 https://console.apify.com/account/integrations 获取；默认关闭，`--social` 开启 |
 
 #### 配置 Apify Token（社媒搜索）
 
@@ -233,7 +246,11 @@ collector-v2.cjs 支持三种搜索源，开箱即用程度如下：
 ```bash
 export APIFY_TOKEN="apify_api_xxxxxxxx"
 ```
-默认使用免费版可用的 `danek/twitter-scraper-ppr` actor（免费用户单次上限 20 条/关键词）。未设置 Token 时社媒环节会自动跳过，不影响其他搜索源。
+默认使用免费版可用的 danek 系列 actor：
+- X/Twitter：`danek/twitter-scraper-ppr`（免费用户单次上限 **20** 条/关键词）
+- Facebook：`danek/facebook-search-ppr`（免费用户单次上限 **5** 条/关键词，支持原生日期过滤）
+
+未设置 Token 时社媒环节会自动跳过，不影响其他搜索源。社媒内容统一标记 `📱 社交`（低可信，需人工核实）。
 
 #### 配置 NewsAPI 密钥
 
