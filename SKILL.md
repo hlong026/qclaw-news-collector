@@ -33,8 +33,8 @@ metadata:
 | 国际 | Google新闻 (SerpAPI) | 英文 | Google新闻搜索 |
 | 国际 | Bing (SerpAPI) | 英文 | Bing搜索 |
 | 国际 | Yandex (SerpAPI) | 英文 | 俄语区补充 |
-| 社交 | X/Twitter (Apify) | 中/英 | 社媒爆料，默认关闭，需 `--social` + `APIFY_TOKEN` |
-| 社交 | Facebook (Apify) | 中/英 | 社媒帖子，原生日期过滤，默认关闭，需 `--social` + `APIFY_TOKEN` |
+| 社交 | X/Twitter (Apify) | 中/英 | 社媒爆料，**默认开启**，需 `APIFY_TOKEN`（无则自动跳过），`--no-social` 可关 |
+| 社交 | Facebook (Apify) | 中/英 | 社媒帖子，原生日期过滤，**默认开启**，需 `APIFY_TOKEN`，`--no-social` 可关 |
 
 ### 媒体来源识别
 
@@ -86,9 +86,10 @@ node ~/.agents/skills/news-collector/scripts/collector-v2.cjs --query="非洲 �
 # 纯英文搜索（国际源为主）
 node ~/.agents/skills/news-collector/scripts/collector-v2.cjs --query="Africa Chinese citizen violence" --days=7
 
-# 开启社媒搜索（X/Twitter，需先 export APIFY_TOKEN，按量计费）
+# 社媒搜索（X/Twitter + Facebook）默认开启，只需先 export APIFY_TOKEN（无则自动跳过），按量计费
 export APIFY_TOKEN="apify_api_xxx"
-node ~/.agents/skills/news-collector/scripts/collector-v2.cjs --query="东南亚 中国公民 诈骗" --days=7 --social
+node ~/.agents/skills/news-collector/scripts/collector-v2.cjs --query="东南亚 中国公民 诈骗" --days=7
+#   --no-social           关闭社媒搜索（或 --social=false）
 #   --social-max=20       社媒每个关键词最多抓取条数（免费版上限 20）
 #   --social-keywords=3   社媒使用前 N 个（最宽的）关键词，控制成本
 

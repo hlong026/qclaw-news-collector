@@ -881,7 +881,8 @@ async function collectNewsV2(query, options = {}) {
     await new Promise(r => setTimeout(r, 1000));
   }
   
-  // 2.5 社媒搜索（Apify X/Twitter）—— 默认关闭，--social 开启，按量计费
+  // 2.5 社媒搜索（Apify X/Twitter + Facebook）—— 默认开启，--social=false 或 --no-social 关闭
+  // 无 APIFY_TOKEN 时自动跳过，不影响其它搜索源；按量计费（免费档 X 20条/FB 5条 每关键词）
   if (options.enableSocial) {
     console.error(`[NewsCollector-v2] === 社媒搜索 (X/Twitter) ===`);
     if (!process.env.APIFY_TOKEN) {
@@ -1397,7 +1398,7 @@ async function main() {
   const maxKeywords = parseInt(params['max-keywords']) || 14;
   const disableKeywordAgent = params['disable-keyword-agent'] === 'true';
   const includeLocal = params['include-local'] !== 'false';
-  const enableSocial = params['social'] === 'true' || params['enable-social'] === 'true';
+  const enableSocial = params['social'] !== 'false' && params['no-social'] !== 'true';
   const socialMax = parseInt(params['social-max']) || CONFIG.apify.freeMaxItems;
   const socialMaxFB = parseInt(params['social-max-fb']) || CONFIG.apify.freeMaxItemsFB;
   const socialMaxKeywords = parseInt(params['social-keywords']) || CONFIG.apify.maxKeywords;
@@ -1407,7 +1408,8 @@ async function main() {
     console.error('Usage: node collector-v2.cjs --query="搜索主题" [--days=7] [--format=markdown|json] [--social]');
     console.error('');
     console.error('选项:');
-    console.error('  --social              开启社媒搜索(X/Twitter + Facebook, 需 APIFY_TOKEN 环境变量, 按量计费)');
+    console.error('  (社媒 X/Twitter + Facebook 默认开启, 需 APIFY_TOKEN 环境变量, 按量计费)');
+    console.error('  --no-social           关闭社媒搜索(或 --social=false)');
     console.error('  --social-max=20       X每个关键词最多抓取条数(免费版上限20)');
     console.error('  --social-max-fb=5     Facebook每个关键词最多抓取条数(免费版上限5)');
     console.error('  --social-keywords=3   社媒搜索使用前N个关键词(控制成本)');
