@@ -35,6 +35,7 @@ metadata:
 | 国际 | Yandex (SerpAPI) | 英文 | 俄语区补充 |
 | 社交 | X/Twitter (Apify) | 中/英 | 社媒爆料，**默认开启**，需 `APIFY_TOKEN`（无则自动跳过），`--no-social` 可关 |
 | 社交 | Facebook (Apify) | 中/英 | 社媒帖子，原生日期过滤，**默认开启**，需 `APIFY_TOKEN`，`--no-social` 可关 |
+| AI | AI搜索 (Apify: Perplexity/ChatGPT/Gemini) | 中/英 | AI综合答案的**引用源拆成独立条目**进表格参与交叉验证，**默认关闭**，`--ai` 开启，需 `APIFY_TOKEN` + 付费Starter |
 
 ### 媒体来源识别
 
@@ -92,6 +93,12 @@ node ~/.agents/skills/news-collector/scripts/collector-v2.cjs --query="东南亚
 #   --no-social           关闭社媒搜索（或 --social=false）
 #   --social-max=20       社媒每个关键词最多抓取条数（免费版上限 20）
 #   --social-keywords=3   社媒使用前 N 个（最宽的）关键词，控制成本
+
+# AI 搜索（Perplexity/ChatGPT/Gemini）默认关闭，--ai 开启；引用源拆条进表格参与交叉验证
+export APIFY_TOKEN="apify_api_xxx"   # 需付费 Starter，AI 插件按量计费
+node ~/.agents/skills/news-collector/scripts/collector-v2.cjs --query="东南亚 中国公民 诈骗" --days=7 --ai
+#   --ai-engines=perplexity,chatgpt,gemini  指定 AI 引擎（默认全开）
+#   --ai-keywords=2       AI 搜索使用前 N 个关键词（控制成本）
 
 # 指定时间范围
 node ~/.agents/skills/news-collector/scripts/collector.cjs --query="AI行业新闻" --days=7
@@ -236,14 +243,15 @@ unzip ~/Downloads/news-collector-skill.zip
 
 ### 依赖配置
 
-collector-v2.cjs 支持三种搜索源，开箱即用程度如下：
+collector-v2.cjs 支持多种搜索源，开箱即用程度如下：
 
 | 搜索源 | 配置文件 | 开箱即用 | 说明 |
 |--------|---------|---------|------|
 | 国内 ProSearch | 无需配置 | ✅ | 内置在 QClaw online-search skill 中，随 QClaw 安装自带 |
 | NewsAPI | 需配置密钥 | ⚠️ | 需注册 https://newsapi.org 获取免费 API Key |
-| SerpAPI (Google/Bing) | 需配置密钥 | ⚠️ | 需注册 https://serpapi.com 获取 API Key |
-| Apify 社媒(X+Facebook) | 需环境变量 | ⚠️ | 需 `export APIFY_TOKEN`，从 https://console.apify.com/account/integrations 获取；默认关闭，`--social` 开启 |
+| SerpAPI (Google/Bing/Yandex) | 需配置密钥 | ⚠️ | 需注册 https://serpapi.com 获取 API Key |
+| Apify 社媒(X+Facebook) | 需环境变量 | ⚠️ | 需 `export APIFY_TOKEN`；**默认开启**，`--no-social` 关闭 |
+| Apify AI搜索(Perplexity/ChatGPT/Gemini) | 需环境变量+付费 | ⚠️ | 需 `export APIFY_TOKEN` + **付费 Starter($29/月)**；默认关闭，`--ai` 开启。引用源拆条进表格参与交叉验证 |
 
 #### 配置 Apify Token（社媒搜索）
 

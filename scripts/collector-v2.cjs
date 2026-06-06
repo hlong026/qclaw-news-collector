@@ -33,7 +33,10 @@ const CONFIG = {
     freeMaxItems: 20,                      // X danek 对免费用户的单次上限
     actorFB: 'danek~facebook-search-ppr',  // 免费版 API 可用（免费用户单次上限 5 条）
     freeMaxItemsFB: 5,                     // Facebook danek 对免费用户的单次上限
-    maxKeywords: 3                         // 社媒按量计费，只取前 N 个关键词控制成本
+    maxKeywords: 3,                        // 社媒按量计费，只取前 N 个关键词控制成本
+    actorAI: 'apify~google-search-scraper',// AI 搜索：官方 scraper 开 AI 插件（需付费 Starter）
+    aiEngines: ['perplexity', 'chatgpt', 'gemini'], // 默认多引擎
+    aiMaxKeywords: 2                        // AI 按量计费，只取前 N 个关键词
   },
 
   // 默认时间范围（天）
@@ -420,6 +423,109 @@ async function searchApifyFB(keyword, options = {}) {
         searchEngine: 'Facebook'
       };
     });
+}
+
+// AI 引擎输出字段名各家不一，用关键词模糊匹配，匹配不到不丢数据（返回空）
+const _AI_ENGINE_NEEDLES = {
+  perplexity: ['perplexity'], chatgpt: ['chatgpt'], gemini: ['gemini'],
+  aimode: ['aimode', 'aioverview'], copilot: ['copilot']
+};
+const _AI_SOURCE_KEYS = ['citation', 'source', 'reference', 'result', 'link'];
+const _AI_ANSWER_KEYS = ['answer', 'response', 'content', 'summary', 'text', 'markdown'];
+
+function _firstStringField(obj, keys) {
+  if (typeof obj === 'string') return obj;
+  if (obj && typeof obj === 'object') {
+    for (const k of Object.keys(obj)) {
+      if (typeof obj[k] === 'string' && keys.some(a => k.toLowerCase().includes(a))) return obj[k];
+    }
+  }
+  return '';
+}
+
+/**
+ * 从一条 AI scraper item 里提取各引擎答案的"引用源"。
+ * 返回 [{engine, title, url, snippet, date, answer}]；字段名容错匹配。
+ */
+function extractAICitations(item) {
+  const out = [];
+  if (!item || typeof item !== 'object') return out;
+  for (const [engine, needles] of Object.entries(_AI_ENGINE_NEEDLES)) {
+    for (const k of Object.keys(item)) {
+      if (!needles.some(n => k.toLowerCase().includes(n))) continue;
+      const val = item[k];
+      const answer = _firstStringField(val, _AI_ANSWER_KEYS);
+      if (!val || typeof val !== 'object') continue;
+      for (const [ck, cv] of Object.entries(val)) {
+        if (!(Array.isArray(cv) && _AI_SOURCE_KEYS.some(s => ck.toLowerCase().includes(s)))) continue;
+        for (const c of cv) {
+          if (c && typeof c === 'object') {
+            out.push({
+              engine, answer,
+              title: c.title || c.name || '',
+              url: c.url || c.link || c.href || '',
+              snippet: c.snippet || c.description || '',
+              date: c.date || c.publishedDate || c.published_at || ''
+            });
+          } else if (typeof c === 'string') {
+            out.push({ engine, answer, title: '', url: c, snippet: '', date: '' });
+          }
+        }
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * 使用 Apify (apify/google-search-scraper) 开 AI 插件搜索，
+ * 把各引擎(Perplexity/ChatGPT/Gemini...)答案里的"引用源"拆成独立文档，
+ * 与其它搜索源同构 {title, url, site, passage, date}，进入统一的时间筛选/交叉验证流程。
+ * ⚠️ AI 插件需 Apify 付费档(Starter $29/月)，按量计费。Token 从 APIFY_TOKEN 读取。
+ */
+async function searchApifyAI(keyword, options = {}) {
+  const token = process.env.APIFY_TOKEN;
+  if (!token) throw new Error('未设置 APIFY_TOKEN 环境变量，跳过 AI 搜索');
+
+  const engines = (options.engines && options.engines.length) ? options.engines : CONFIG.apify.aiEngines;
+  const engineFields = {
+    perplexity: ['perplexitySearch', { enablePerplexity: true, returnRelatedQuestions: true }],
+    chatgpt: ['chatGptSearch', { enableChatGpt: true }],
+    gemini: ['geminiSearch', { enableGemini: true }],
+    aimode: ['aiModeSearch', { enableAiMode: true }],
+    copilot: ['copilotSearch', { enableCopilot: true }]
+  };
+  const input = {
+    queries: keyword, maxPagesPerQuery: 1,
+    countryCode: 'us', languageCode: 'zh-CN',
+    disableGoogleSearchResults: true // 只要 AI 答案，跳过传统 SERP 更省
+  };
+  for (const e of engines) {
+    if (engineFields[e]) { const [f, v] = engineFields[e]; input[f] = v; }
+  }
+
+  const url = `https://api.apify.com/v2/acts/${CONFIG.apify.actorAI}/run-sync-get-dataset-items?token=${token}`;
+  const items = await httpsPostJSON(url, input);
+  if (!Array.isArray(items)) {
+    const msg = items && items.error ? items.error.message : '未知错误';
+    throw new Error(`Apify AI 返回异常: ${msg}`);
+  }
+
+  const docs = [];
+  for (const item of items) {
+    for (const cite of extractAICitations(item)) {
+      if (!cite.url) continue;
+      docs.push({
+        title: cite.title || (cite.snippet || '').slice(0, 60) || 'AI 引用源',
+        url: cite.url,
+        site: `${cite.engine} 引用`,
+        passage: cite.snippet || cite.answer || '',
+        date: cite.date || '', // AI 引用源通常无日期，留空由"发生时间提取"兜底
+        searchEngine: `AI-${cite.engine}`
+      });
+    }
+  }
+  return docs;
 }
 
 /**
@@ -1047,6 +1153,38 @@ async function collectNewsV2(query, options = {}) {
     }
   }
 
+  // 2.6 AI 搜索（Apify google-search-scraper + AI 插件）—— 默认关闭，--ai 开启
+  // 把 Perplexity/ChatGPT/Gemini 答案里的引用源拆成独立文档，进入统一的时间筛选/交叉验证。
+  // ⚠️ 需 APIFY_TOKEN + 付费 Starter，按量计费；无 token 自动跳过。引用源按其 URL 正常判定可信度。
+  if (options.enableAI) {
+    const aiEngines = (options.aiEngines && options.aiEngines.length) ? options.aiEngines : CONFIG.apify.aiEngines;
+    console.error(`[NewsCollector-v2] === AI 搜索 (${aiEngines.join('/')}) ===`);
+    if (!process.env.APIFY_TOKEN) {
+      console.error(`[NewsCollector-v2] ⚠️ 未设置 APIFY_TOKEN，跳过 AI 搜索`);
+    } else {
+      const aiKeywords = [...new Set(keywords)].slice(0, options.aiMaxKeywords || CONFIG.apify.aiMaxKeywords);
+      for (const keyword of aiKeywords) {
+        console.error(`[NewsCollector-v2] AI搜索: "${keyword}"`);
+        try {
+          const aiResults = await searchApifyAI(keyword, { engines: aiEngines });
+          allResults.push(...aiResults.map(item => ({
+            title: item.title,
+            url: item.url,
+            site: item.site,
+            passage: item.passage,
+            date: item.date,
+            searchKeyword: keyword,
+            searchSource: item.searchEngine
+          })));
+          console.error(`[NewsCollector-v2] AI返回 ${aiResults.length} 条引用源`);
+        } catch (err) {
+          console.error(`[NewsCollector-v2] AI搜索失败:`, err.message);
+        }
+        await new Promise(r => setTimeout(r, 1500));
+      }
+    }
+  }
+
   console.error(`[NewsCollector-v2] 原始结果: ${allResults.length} 条`);
 
   // 3. 去重（基于URL）
@@ -1216,7 +1354,11 @@ async function collectNewsV2(query, options = {}) {
     socialCount: finalNews.filter(n => n.sourceRegion === 'social').length,
     news: finalNews,
     summary: generateSummary(finalNews),
-    notes: options.enableSocial ? '已集成NewsAPI国际搜索 + Apify社媒搜索(X/Twitter + Facebook)' : '已集成NewsAPI国际搜索'
+    notes: [
+      '已集成NewsAPI国际搜索',
+      options.enableSocial ? 'Apify社媒(X/Twitter + Facebook)' : null,
+      options.enableAI ? `AI搜索(${((options.aiEngines && options.aiEngines.length) ? options.aiEngines : CONFIG.apify.aiEngines).join('/')})` : null
+    ].filter(Boolean).join(' + ')
   };
   
   return report;
@@ -1400,9 +1542,12 @@ async function main() {
   const socialMaxFB = parseInt(params['social-max-fb']) || CONFIG.apify.freeMaxItemsFB;
   const socialMaxKeywords = parseInt(params['social-keywords']) || CONFIG.apify.maxKeywords;
   const eventDedup = params['no-event-dedup'] !== 'true';
-  
+  const enableAI = params['ai'] === 'true' || params['enable-ai'] === 'true';
+  const aiEngines = (params['ai-engines'] || '').split(',').map(s => s.trim()).filter(Boolean);
+  const aiMaxKeywords = parseInt(params['ai-keywords']) || CONFIG.apify.aiMaxKeywords;
+
   if (!query) {
-    console.error('Usage: node collector-v2.cjs --query="搜索主题" [--days=7] [--format=markdown|json] [--social]');
+    console.error('Usage: node collector-v2.cjs --query="搜索主题" [--days=7] [--format=markdown|json] [--social] [--ai]');
     console.error('');
     console.error('选项:');
     console.error('  (社媒 X/Twitter + Facebook 默认开启, 需 APIFY_TOKEN 环境变量, 按量计费)');
@@ -1410,14 +1555,17 @@ async function main() {
     console.error('  --social-max=20       X每个关键词最多抓取条数(免费版上限20)');
     console.error('  --social-max-fb=5     Facebook每个关键词最多抓取条数(免费版上限5)');
     console.error('  --social-keywords=3   社媒搜索使用前N个关键词(控制成本)');
+    console.error('  --ai                  开启 AI 搜索(Perplexity/ChatGPT/Gemini, 默认关闭, 需 APIFY_TOKEN + 付费Starter)');
+    console.error('  --ai-engines=perplexity,chatgpt,gemini  指定 AI 引擎');
+    console.error('  --ai-keywords=2       AI 搜索使用前N个关键词(控制成本)');
     console.error('');
     console.error('示例:');
     console.error('  node collector-v2.cjs --query="非洲 中国公民" --days=7');
-    console.error('  node collector-v2.cjs --query="东南亚 中国公民 诈骗" --days=7 --social');
+    console.error('  node collector-v2.cjs --query="东南亚 中国公民 诈骗" --days=7 --ai');
     console.error('  node collector-v2.cjs --query="Africa Chinese citizen violence" --days=7 --format=json');
     process.exit(1);
   }
-  
+
   try {
     const report = await collectNewsV2(query, {
       days,
@@ -1429,7 +1577,10 @@ async function main() {
       socialMax,
       socialMaxFB,
       socialMaxKeywords,
-      eventDedup
+      eventDedup,
+      enableAI,
+      aiEngines,
+      aiMaxKeywords
     });
     
     if (format === 'json') {
@@ -1469,6 +1620,8 @@ module.exports = {
   searchSerpAPIYandex,
   searchApifyX,
   searchApifyFB,
+  searchApifyAI,
+  extractAICitations,
   dedupeByEvent,
   CONFIG
 };
